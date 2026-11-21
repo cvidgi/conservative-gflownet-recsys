@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+
+os.environ.setdefault("USE_TF", "0")
+os.environ.setdefault("USE_FLAX", "0")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="H1-H2 for one checkpoint: free and catalog-constrained beam search "
+                    "plus full-catalog ranking on a user subsample.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--checkpoint", default="Qwen/Qwen2.5-1.5B-Instruct")
+    parser.add_argument("--data-dir", type=Path, default=PROJECT_ROOT / "data/processed/amazon2018/Video_Games")
+    parser.add_argument("--examples-dir", type=Path, help="Defaults to <data-dir>/examples.")
+    parser.add_argument("--split", choices=("validation", "test"), default="validation")
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--max-examples", type=int, help="Seeded random subsample of the split.")
+    parser.add_argument("--catalog-users", type=int, default=100, help="Users ranked against the whole catalog.")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--ks", type=int, nargs="+", default=[5, 10])
+    parser.add_argument("--num-beams", type=int, default=10)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--max-length", type=int, default=1024)
+    parser.add_argument("--max-item-tokens", type=int, default=128)
+    parser.add_argument("--catalog-chunk-size", type=int, default=32)
+    parser.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:N or mps.")
+    parser.add_argument("--local-files-only", action="store_true")
+    args = parser.parse_args()
+    k = max(args.ks)
+    if args.num_beams < k:
+        parser.error("--num-beams must be at least max(--ks)")
+
+    sys.path.insert(0, str(PROJECT_ROOT))
+    import numpy as np
+    import pandas as pd
+    import torch
+    from transformers import AutoTokenizer, GenerationConfig
+
+    from datasets.language_model import RecommendationCollator, RecommendationDataset, encode_catalog
+    from decoding import beam_recommend, build_trie, score_catalog
+    from metrics import list_rank, rank_metrics
+    from models import LLMRecommender
+    from training import resolve_device
+
+    args.output_dir.mkdir(parents=True, exist_ok=False)
+    examples_dir = args.examples_dir or args.data_dir / "examples"
+    catalog = pd.read_csv(args.data_dir / "catalog.csv.gz", keep_default_na=False, dtype={"asin": str, "title": str})
+    tokenizer = AutoTokenizer.from_pretrained(args.checkpoint, local_files_only=args.local_files_only)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    eos, pad = tokenizer.eos_token_id, tokenizer.pad_token_id
+    item_tokens = encode_catalog(catalog, tokenizer, max_item_tokens=args.max_item_tokens)
+    item_ids = list(item_tokens)
+    paths = [item_tokens[item] for item in item_ids]
+    item_index = {item: index for index, item in enumerate(item_ids)}
+    item_by_path = {path: item for item, path in item_tokens.items()}
+    trie = build_trie(paths)
+    groups = catalog.set_index("item_id")["item_group"].to_dict()
+
+    dataset = RecommendationDataset(
+        examples_dir / f"{args.split}.jsonl.gz", catalog, tokenizer, item_tokens=item_tokens,
+        max_length=args.max_length, max_item_tokens=args.max_item_tokens,
+    )
+    rng = np.random.default_rng(args.seed)
+    indices = list(range(len(dataset)))
+    if args.max_examples is not None and args.max_examples < len(dataset):
+        indices = sorted(rng.choice(len(dataset), args.max_examples, replace=False).tolist())
+        dataset.examples = [dataset.examples[index] for index in indices]
+    users = sorted({example["user_id"] for example in dataset.examples})
+    catalog_users = set(rng.choice(users, min(args.catalog_users, len(users)), replace=False).tolist())
+
+    device = resolve_device(args.device)
+    model = LLMRecommender.from_pretrained(
+        args.checkpoint, local_files_only=args.local_files_only, dtype=torch.float32,
+    ).to(device).eval()
+    model.backbone.generation_config = GenerationConfig(eos_token_id=eos, pad_token_id=pad)
+    collator = RecommendationCollator(tokenizer)
+    options = {"k": k, "num_beams": args.num_beams, "max_new_tokens": max(map(len, paths)),
+               "eos_token_id": eos, "pad_token_id": pad}
+    modes = ("free", "constrained")
+    recommended = {mode: {cutoff: set() for cutoff in args.ks} for mode in modes}
+    records = []
+    print(f"Examples: {len(dataset):,}; catalog items: {len(paths):,}; "
+          f"catalog-ranked users: {len(catalog_users):,}; device: {device}", flush=True)
+    for start in range(0, len(dataset), args.batch_size):
+        positions = range(start, min(start + args.batch_size, len(dataset)))
+        encoded = [dataset[position] for position in positions]
+        batch = collator(encoded)
+        prompt_ids = batch["prompt_input_ids"].to(device)
+        prompt_mask = batch["prompt_attention_mask"].to(device)
+        lists = {
+            "free": beam_recommend(model, prompt_ids, prompt_mask, item_by_path, **options),
+            "constrained": beam_recommend(model, prompt_ids, prompt_mask, item_by_path, trie=trie, **options),
+        }
+        for row, position in enumerate(positions):
+            example = dataset.examples[position]
+            target = example["target_item_id"]
+            record = {"example_index": indices[position], "user_id": example["user_id"],
+                      "target_item_id": target, "target_group": groups[target]}
+            for mode in modes:
+                items = lists[mode][row]
+                record[f"{mode}_invalid"] = items.count(None)
+                record.update({f"{mode}_{name}": value
+                               for name, value in rank_metrics(list_rank(items, target), args.ks).items()})
+                for cutoff in args.ks:
+                    recommended[mode][cutoff].update(item for item in items[:cutoff] if item is not None)
+            if example["user_id"] in catalog_users:
+                scores = score_catalog(model.backbone, encoded[row]["prompt_ids"], paths,
+                                       chunk_size=args.catalog_chunk_size)
+                rank = int((scores > scores[item_index[target]]).sum()) + 1
+                record.update({f"catalog_{name}": value for name, value in rank_metrics(rank, args.ks).items()})
+            records.append(record)
+        print(f"{len(records):,}/{len(dataset):,} examples", flush=True)
+
+    frame = pd.DataFrame(records)
+    frame.to_csv(args.output_dir / "examples.csv", index=False)
+    metric_columns = [column for column in frame if "@" in column]
+    summary = {
+        "arguments": {name: str(value) for name, value in vars(args).items()},
+        "examples": len(frame), "users": frame["user_id"].nunique(),
+        "means": frame[metric_columns].mean().to_dict(),
+        "counts": frame[metric_columns].count().to_dict(),
+        "invalid_rate": {mode: frame[f"{mode}_invalid"].sum() / (len(frame) * k) for mode in modes},
+        "coverage": {f"{mode}@{cutoff}": len(recommended[mode][cutoff]) / len(paths)
+                     for mode in modes for cutoff in args.ks},
+        "by_target_group": frame.groupby("target_group")[metric_columns].mean().to_dict("index"),
+    }
+    text = json.dumps(summary, ensure_ascii=False, indent=2, default=float)
+    (args.output_dir / "summary.json").write_text(text + "\n", encoding="utf-8")
+    print(text, flush=True)
+
+
+if __name__ == "__main__":
+    main()

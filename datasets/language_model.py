@@ -26,7 +26,7 @@ def encode_prompt(tokenizer, history_titles) -> list[int]:
     if getattr(tokenizer, "chat_template", None):
         return list(tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}],
-            tokenize=True, add_generation_prompt=True,
+            tokenize=True, add_generation_prompt=True, return_dict=False,
         ))
     return list(tokenizer.encode(prompt + "\nRecommendation:", add_special_tokens=True))
 
