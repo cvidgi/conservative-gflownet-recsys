@@ -16,6 +16,10 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 
 
+class EmptyTrainCoreError(ValueError):
+    """The configured train k-core contains no interactions."""
+
+
 def iter_jsonl(path):
     """Read JSON Lines from a plain file or a gzip archive, one record at a time."""
     path = Path(path)
@@ -121,7 +125,7 @@ def _train_core(events, train_end, min_user_interactions, min_item_interactions,
         if len(train) == previous_size:
             break
     if train.empty:
-        raise ValueError("Train k-core is empty; reduce the minimum interaction counts")
+        raise EmptyTrainCoreError("Train k-core is empty; reduce the minimum interaction counts")
     user_counts = train["user_id"].value_counts()
     item_counts = train["item_id"].value_counts()
     counts["train_users"] = len(user_counts)
@@ -130,7 +134,10 @@ def _train_core(events, train_end, min_user_interactions, min_item_interactions,
     return user_counts, item_counts
 
 
-def _mark_tables(events, catalog, users, user_counts, item_counts, train_end, validation_end, counts):
+def _mark_tables(
+    events, catalog, users, user_counts, item_counts, train_end, validation_end, counts,
+    *, holdout_validation=(), holdout_test=(),
+):
     catalog["train_count"] = catalog["item_id"].map(item_counts).fillna(0).astype("int64")
     users["train_count"] = users["user_id"].map(user_counts).fillna(0).astype("int64")
     catalog["item_group"] = "filtered_warm"
@@ -138,12 +145,15 @@ def _mark_tables(events, catalog, users, user_counts, item_counts, train_end, va
     catalog.loc[catalog["first_seen"] > train_end, "item_group"] = "cold_validation"
     catalog.loc[catalog["first_seen"] > validation_end, "item_group"] = "cold_test"
     catalog.loc[catalog["first_seen"].isna(), "item_group"] = "catalog_only"
+    if holdout_validation or holdout_test:
+        catalog.loc[catalog["item_id"].isin(holdout_validation), "item_group"] = "cold_validation"
+        catalog.loc[catalog["item_id"].isin(holdout_test), "item_group"] = "cold_test"
 
-    # Keep the full clean log; eligibility does not remove any rows.
+    # Eligibility marks the usable rows in the supplied, possibly held-out log.
     events["split"] = "test"
     events.loc[events["timestamp"] <= validation_end, "split"] = "validation"
     events.loc[events["timestamp"] <= train_end, "split"] = "train"
-    cold_items = catalog.loc[catalog["first_seen"] > train_end, "item_id"]
+    cold_items = catalog.loc[catalog["item_group"].isin(("cold_validation", "cold_test")), "item_id"]
     events["eligible"] = (events["user_id"].isin(user_counts.index) &
                           (events["item_id"].isin(item_counts.index) | events["item_id"].isin(cold_items))).astype("int8")
     counts["split_interactions"] = events["split"].value_counts(sort=False).to_dict()

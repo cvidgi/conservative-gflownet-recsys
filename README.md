@@ -89,6 +89,19 @@ $$
 
 **Реализуемость:** Требования к ресурсам фиксируем после пилотных запусков. При нехватке памяти используем меньшую LLM для всех вариантов. Если код CFlower недоступен, реализуем штраф по [1] поверх Flower и явно отмечаем адаптацию. Все четыре гипотезы проверяем на одном основном наборе данных. Результат — воспроизводимый анализ причин улучшения и проверка новой регуляризации.
 
+## Искусственный cold split для H3
+
+Из готовой категории можно собрать отдельный набор с минимальной долей cold среди **уникальных целевых товаров**. Естественные cold-товары входят в эту долю. В test cold считаются только товары, отсутствующие в train и validation.
+
+```bash
+python3 scripts/build_cold_holdout.py \
+  --data-dir data/processed/amazon2018/Video_Games \
+  --output-dir data/processed/holdout/Video_Games \
+  --validation-cold-fraction 0.15 --test-cold-fraction 0.15 --seed 42
+```
+
+Скрипт удаляет взаимодействия выбранной validation-группы из train, а test-группы — из train и validation. Названия остаются в каталоге, истории и train-цели строятся заново. В `manifest.json` записаны запрошенные доли товаров, фактические доли товаров и примеров, а также списки скрытых ID. Для обучения и оценки передавайте новую директорию через `--data-dir`, чтобы train trie и награды использовали пересчитанные `train_count`.
+
 ## Источники
 
 [1] Improving LLM-Based Recommenders with Conservative Generative Flow Networks (CFlower). [OpenReview: FXIy6qfQIR](https://openreview.net/forum?id=FXIy6qfQIR).

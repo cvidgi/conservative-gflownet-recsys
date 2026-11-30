@@ -60,11 +60,12 @@ class RecommendationDataset(Dataset):
 
     Catalog token paths are shared by SFT, sampling and decoding. Context is
     shortened only by dropping whole oldest history items; targets retain EOS.
+    An answer token budget reserves room for a sampled title as well.
     """
 
     def __init__(
         self, examples_path, catalog, tokenizer, *, item_tokens=None,
-        max_length=1024, max_item_tokens=128, max_examples=None,
+        max_length=1024, max_item_tokens=128, max_examples=None, answer_token_budget=None,
     ):
         self.examples = list(islice(iter_jsonl(examples_path), max_examples))
         self.titles = catalog.set_index("item_id")["title"].to_dict()
@@ -74,6 +75,7 @@ class RecommendationDataset(Dataset):
             if item_tokens is None else item_tokens
         )
         self.max_length = max_length
+        self.answer_token_budget = answer_token_budget
 
     def __len__(self):
         return len(self.examples)
@@ -82,10 +84,11 @@ class RecommendationDataset(Dataset):
         example = self.examples[index]
         history = [self.titles[item_id] for item_id in example["history_item_ids"]]
         answer = list(self.item_tokens[example["target_item_id"]])
+        answer_budget = max(len(answer), self.answer_token_budget or 0)
         prompt_ids = encode_prompt(self.tokenizer, history)
-        while len(prompt_ids) + len(answer) > self.max_length:
+        while len(prompt_ids) + answer_budget > self.max_length:
             if not history:
-                raise ValueError("The empty-history prompt and complete target exceed max_length")
+                raise ValueError("The empty-history prompt and reserved answer tokens exceed max_length")
             history = history[1:]
             prompt_ids = encode_prompt(self.tokenizer, history)
         return {
