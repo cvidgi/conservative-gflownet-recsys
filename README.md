@@ -102,6 +102,66 @@ python3 scripts/build_cold_holdout.py \
 
 Скрипт удаляет взаимодействия выбранной validation-группы из train, а test-группы — из train и validation. Названия остаются в каталоге, истории и train-цели строятся заново. В `manifest.json` записаны запрошенные доли товаров, фактические доли товаров и примеров, а также списки скрытых ID. Для обучения и оценки передавайте новую директорию через `--data-dir`, чтобы train trie и награды использовали пересчитанные `train_count`.
 
+## Запуск H3 без LoRA
+
+Команды выполняются из корня репозитория. Установите PyTorch со сборкой CUDA для вашей карты, затем `python -m pip install -r requirements.txt`. Убедитесь, что `python -c "import torch; print(torch.cuda.is_available(), torch.cuda.is_bf16_supported())"` выводит два значения `True` для полного BF16 на GPU.
+
+Каталог `data/` не входит в Git. На машину с GPU можно скопировать готовую папку `data/processed/amazon2018/Video_Games` вместе с `examples/`. Для подготовки с нуля в Bash выполните следующие команды.
+
+```bash
+bash scripts/download_amazon2018.sh --category Video_Games
+python scripts/preprocess_amazon2018.py --category Video_Games
+python scripts/build_examples.py --category Video_Games
+```
+
+### Проверка памяти
+
+По умолчанию обучаются все параметры Qwen2.5-1.5B-Instruct. Используются CUDA, BF16 для весов, градиентов и моментов AdamW, batch size 1, накопление за 16 микробатчей и gradient checkpointing. Для проверки запустите по два шага оптимизатора на каждый вариант. Второй шаг покажет потребление памяти с уже созданными состояниями AdamW.
+
+```bash
+python scripts/run_h3.py --alphas 1 0 --max-steps 2 --max-validation-examples 16 --output-dir outputs/h3-smoke
+```
+
+На 1,54 млрд параметров только веса, градиенты и два момента занимают около 11,5 ГиБ. Остальная память нужна для активаций и временных буферов. Проверьте `peak_allocated_gib` и `peak_reserved_gib` в `steps.jsonl`, а также пик после валидации в `history.json`. Полный BF16 может округлять малые обновления до нуля. Поле `sample_changed_fraction` показывает долю изменившихся весов в небольшой выборке за шаг. Два шага проверяют запуск, для оценки качества требуется обучение.
+
+### Выбор коэффициентов и точности
+
+`--alphas` задаёт только те значения $\alpha_{\mathrm{new}}$, которые нужно запустить. `--alpha-invalid` фиксирует штраф вне каталога, по умолчанию 1. При равенстве коэффициентов запускается CFlower, при меньшем значении — двухуровневый штраф. Для каждой модели создаётся отдельный процесс с исходными весами и одинаковым seed. Добавьте `--dry-run`, чтобы проверить команды без загрузки модели или создания файлов.
+
+```bash
+# Только одно значение alpha_new
+python scripts/run_h3.py --alphas 0.1 --precision bf16 --output-dir outputs/h3-single
+
+# Естественный cold start, базовая модель и три варианта
+python scripts/run_h3.py --alphas 1 0.5 0.1 0 --seed 42
+
+# Искусственный holdout из раздела выше
+python scripts/run_h3.py --data-dir data/processed/holdout/Video_Games --alpha-invalid 1 --alphas 1 0.1 0 --seed 42
+
+# После выбора на validation оценить сохранённую пару на test без повторного обучения
+python scripts/run_h3.py --eval-only --split test --alphas 1 0.1 --seed 42
+```
+
+Для `--eval-only` повторите тот же `--data-dir`, `--output-dir` (если задан), `--seed`, `--alpha-invalid` и параметры оценки. Проверяется контрольная сумма каталога, включая train-частоты и группы товаров. Для обучения без финальной оценки используйте `--train-only`. Выбор лучшей эпохи по constrained validation NDCG@10 остаётся включён. `--max-steps` ограничивает число обновлений на модель, `--max-validation-examples` задаёт общую случайную подвыборку validation для выбора эпохи и оценки с фиксированным `--eval-seed`.
+
+| `run_h3.py --precision` | Веса и состояния AdamW | Вычисления |
+|---|---|---|
+| `bf16` (по умолчанию) | BF16 | BF16, функции потерь в FP32 |
+| `float32` | FP32 | FP32 |
+| `amp-bf16` | FP32 | Смешанная точность BF16 |
+| `float16` | FP32 | Смешанная точность FP16 с GradScaler |
+| `auto` | FP32 | AMP BF16 при поддержке CUDA, иначе FP32 |
+
+Режимы с весами FP32 требуют больше 16 ГБ для этой модели с AdamW. Для прямого вызова `train_recommender.py` полному BF16 соответствует `--precision full-bf16`, прежний `--precision bfloat16` оставляет веса FP32. Остальные параметры доступны через `python scripts/run_h3.py --help`.
+
+### Результаты
+
+Для исходных данных и $\alpha_{\mathrm{new}}=0.1$ пример пути — `outputs/h3/amazon2018/Video_Games/seed_42/invalid_1/new_0.1/`. Заданный `--output-dir` заменяет часть пути до `seed_42`. Для повторного запуска используйте новую директорию, существующие результаты защищены от перезаписи.
+
+- `best/` содержит лучшую модель, токенизатор и параметры обучения. Для экономии диска запускатель H3 сохраняет только лучшую эпоху без состояния оптимизатора.
+- `validation/summary.json` и `validation/examples.csv` содержат метрики и результаты по примерам. В `slices` отдельно доступны warm, cold_validation и cold_test, у холодных групп есть разрез `by_cold_source` по natural и holdout.
+- Если CFlower входит в список, `comparison.json` каждого кандидата содержит разность constrained cold-NDCG@10, 95%-й парный bootstrap-интервал по пользователям и изменение общей доли невалидных свободных генераций. На validation учитывается `cold_validation`, на test — только `cold_test`. Поле `meets_h3` проверяет положительную разность и рост invalid rate не более чем на 1 п.п. При отсутствии нужных cold-примеров результат равен `null`.
+
 ## Источники
 
 [1] Improving LLM-Based Recommenders with Conservative Generative Flow Networks (CFlower). [OpenReview: FXIy6qfQIR](https://openreview.net/forum?id=FXIy6qfQIR).

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,9 +12,40 @@ os.environ.setdefault("USE_FLAX", "0")
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
+def summarize(frame, catalog, recommended):
+    """Coverage counts items from each slice recommended across all evaluated prompts."""
+    columns = [column for column in frame if "@" in column]
+    k = max(recommended["free"])
+
+    def stats(rows, items):
+        ids = set(items["item_id"])
+        return {
+            "examples": len(rows), "users": rows["user_id"].nunique(),
+            "means": rows[columns].mean().dropna().to_dict(),
+            "counts": rows[columns].count().to_dict(),
+            "invalid_rate": {mode: rows[f"{mode}_invalid"].sum() / (len(rows) * k) for mode in recommended},
+            "coverage": {f"{mode}@{cutoff}": len(predicted & ids) / len(ids)
+                         for mode, lists in recommended.items() for cutoff, predicted in lists.items()},
+        }
+
+    summary = stats(frame, catalog)
+    summary["slices"] = {}
+    for group, rows in frame.groupby("target_group"):
+        items = catalog[catalog["item_group"].eq(group)]
+        result = stats(rows, items)
+        if group.startswith("cold_"):
+            result["by_cold_source"] = {
+                source: stats(subset, items[items["cold_source"].eq(source)])
+                for source, subset in rows.groupby("cold_source")
+            }
+        summary["slices"][group] = result
+    summary["by_target_group"] = {name: result["means"] for name, result in summary["slices"].items()}
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="H1-H2 for one checkpoint: free and catalog-constrained beam search "
+        description="H1-H3 for one checkpoint: free and catalog-constrained beam search "
                     "plus full-catalog ranking on a user subsample.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -30,11 +62,16 @@ def main():
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--max-length", type=int, default=1024)
     parser.add_argument("--max-item-tokens", type=int, default=128)
+    parser.add_argument("--reserve-item-tokens", action="store_true",
+                        help="Reserve the longest catalog title for every prompt, as in Flow training.")
     parser.add_argument("--catalog-chunk-size", type=int, default=32)
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:N or mps.")
+    parser.add_argument("--precision", choices=("float32", "bfloat16"), default="float32")
     parser.add_argument("--local-files-only", action="store_true")
     args = parser.parse_args()
     k = max(args.ks)
+    if min(args.ks) < 1 or args.batch_size < 1 or (args.max_examples is not None and args.max_examples < 1):
+        parser.error("--ks, --batch-size and --max-examples must be positive")
     if args.num_beams < k:
         parser.error("--num-beams must be at least max(--ks)")
 
@@ -50,9 +87,12 @@ def main():
     from models import LLMRecommender
     from training import resolve_device
 
-    args.output_dir.mkdir(parents=True, exist_ok=False)
     examples_dir = args.examples_dir or args.data_dir / "examples"
-    catalog = pd.read_csv(args.data_dir / "catalog.csv.gz", keep_default_na=False, dtype={"asin": str, "title": str})
+    catalog_path = args.data_dir / "catalog.csv.gz"
+    catalog_sha256 = hashlib.sha256(catalog_path.read_bytes()).hexdigest()
+    catalog = pd.read_csv(catalog_path, keep_default_na=False, dtype={"asin": str, "title": str})
+    if "cold_source" not in catalog:
+        catalog["cold_source"] = np.where(catalog["item_group"].str.startswith("cold_"), "natural", "")
     tokenizer = AutoTokenizer.from_pretrained(args.checkpoint, local_files_only=args.local_files_only)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -64,12 +104,16 @@ def main():
     item_by_path = {path: item for item, path in item_tokens.items()}
     trie = build_trie(paths)
     groups = catalog.set_index("item_id")["item_group"].to_dict()
+    sources = catalog.set_index("item_id")["cold_source"].to_dict()
 
     dataset = RecommendationDataset(
         examples_dir / f"{args.split}.jsonl.gz", catalog, tokenizer, item_tokens=item_tokens,
         max_length=args.max_length, max_item_tokens=args.max_item_tokens,
+        answer_token_budget=max(map(len, paths)) if args.reserve_item_tokens else None,
     )
     rng = np.random.default_rng(args.seed)
+    if not len(dataset):
+        parser.error(f"Empty {args.split} split")
     indices = list(range(len(dataset)))
     if args.max_examples is not None and args.max_examples < len(dataset):
         indices = sorted(rng.choice(len(dataset), args.max_examples, replace=False).tolist())
@@ -78,8 +122,12 @@ def main():
     catalog_users = set(rng.choice(users, min(args.catalog_users, len(users)), replace=False).tolist())
 
     device = resolve_device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA is unavailable. Check your PyTorch CUDA build and GPU driver.")
+    if args.output_dir.exists():
+        parser.error(f"{args.output_dir} already exists. Choose a new --output-dir.")
     model = LLMRecommender.from_pretrained(
-        args.checkpoint, local_files_only=args.local_files_only, dtype=torch.float32,
+        args.checkpoint, local_files_only=args.local_files_only, dtype=getattr(torch, args.precision),
     ).to(device).eval()
     model.backbone.generation_config = GenerationConfig(eos_token_id=eos, pad_token_id=pad)
     collator = RecommendationCollator(tokenizer)
@@ -88,6 +136,7 @@ def main():
     modes = ("free", "constrained")
     recommended = {mode: {cutoff: set() for cutoff in args.ks} for mode in modes}
     records = []
+    prompts = hashlib.sha256()
     print(f"Examples: {len(dataset):,}; catalog items: {len(paths):,}; "
           f"catalog-ranked users: {len(catalog_users):,}; device: {device}", flush=True)
     for start in range(0, len(dataset), args.batch_size):
@@ -102,9 +151,10 @@ def main():
         }
         for row, position in enumerate(positions):
             example = dataset.examples[position]
+            prompts.update(json.dumps(encoded[row]["prompt_ids"]).encode("ascii"))
             target = example["target_item_id"]
             record = {"example_index": indices[position], "user_id": example["user_id"],
-                      "target_item_id": target, "target_group": groups[target]}
+                      "target_item_id": target, "target_group": groups[target], "cold_source": sources[target]}
             for mode in modes:
                 items = lists[mode][row]
                 record[f"{mode}_invalid"] = items.count(None)
@@ -120,20 +170,14 @@ def main():
             records.append(record)
         print(f"{len(records):,}/{len(dataset):,} examples", flush=True)
 
+    args.output_dir.mkdir(parents=True, exist_ok=False)
     frame = pd.DataFrame(records)
     frame.to_csv(args.output_dir / "examples.csv", index=False)
-    metric_columns = [column for column in frame if "@" in column]
-    summary = {
-        "arguments": {name: str(value) for name, value in vars(args).items()},
-        "examples": len(frame), "users": frame["user_id"].nunique(),
-        "means": frame[metric_columns].mean().to_dict(),
-        "counts": frame[metric_columns].count().to_dict(),
-        "invalid_rate": {mode: frame[f"{mode}_invalid"].sum() / (len(frame) * k) for mode in modes},
-        "coverage": {f"{mode}@{cutoff}": len(recommended[mode][cutoff]) / len(paths)
-                     for mode in modes for cutoff in args.ks},
-        "by_target_group": frame.groupby("target_group")[metric_columns].mean().to_dict("index"),
-    }
-    text = json.dumps(summary, ensure_ascii=False, indent=2, default=float)
+    summary = summarize(frame, catalog, recommended)
+    summary["catalog_sha256"] = catalog_sha256
+    summary["prompts_sha256"] = prompts.hexdigest()
+    summary["arguments"] = {name: str(value) for name, value in vars(args).items()}
+    text = json.dumps(summary, ensure_ascii=False, indent=2, default=float, allow_nan=False)
     (args.output_dir / "summary.json").write_text(text + "\n", encoding="utf-8")
     print(text, flush=True)
 

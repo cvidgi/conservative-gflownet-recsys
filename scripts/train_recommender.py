@@ -2,6 +2,7 @@
 """Train a recommender on prepared history-to-next-item examples."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -61,10 +62,26 @@ def main():
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--max-steps", type=int, help="Maximum optimizer updates.")
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:N or mps.")
-    parser.add_argument("--precision", choices=("auto", "float32", "bfloat16"), default="auto")
+    parser.add_argument("--precision", choices=("auto", "float32", "bfloat16", "float16", "full-bf16"),
+                        default="auto", help="bfloat16/float16 use AMP and FP32 weights. "
+                        "full-bf16 stores weights, gradients and AdamW moments in BF16.")
     parser.add_argument("--gradient-checkpointing", action="store_true")
+    parser.add_argument("--selection-metric", choices=("ce", "ndcg@10"), default="ce")
+    parser.add_argument("--num-beams", type=int, default=10, help="Beam width for constrained validation.")
+    parser.add_argument("--validation-seed", type=int,
+                        help="Sample --max-validation-examples uniformly instead of taking the first rows.")
+    parser.add_argument("--save-best-only", action="store_true",
+                        help="Save best weights and tokenizer only, without optimizer state.")
     args = parser.parse_args()
     use_flow = args.variant != "sft"
+    if args.selection_metric == "ndcg@10" and args.num_beams < 10:
+        parser.error("--num-beams must be at least 10 for NDCG@10")
+    if any(n is not None and n < 1 for n in (args.max_train_examples, args.max_validation_examples,
+                                            args.max_steps, args.epochs, args.batch_size,
+                                            args.gradient_accumulation_steps, args.log_every)):
+        parser.error("Example, step, epoch and batch counts must be positive")
+    if args.output_dir is not None and args.output_dir.exists():
+        parser.error(f"{args.output_dir} already exists. Choose a new --output-dir.")
     if use_flow and any(not math.isfinite(value) or value <= 0 for value in (args.beta, args.length_weight)):
         parser.error("--beta and --length-weight must be finite and positive for Flow training")
     if args.variant in ("cflower", "two-level") and not (0 <= args.alpha_invalid < math.inf):
@@ -83,15 +100,20 @@ def main():
     # Prefer the project's datasets package over a separately installed HF one.
     sys.path.insert(0, str(PROJECT_ROOT))
     import pandas as pd
-    import torch
     from transformers import AutoTokenizer
 
     from datasets.language_model import RecommendationDataset, encode_catalog
     from models import CFlowerRecommender, FlowerRecommender, LLMRecommender, SFTRecommender
-    from training.trainer import TrainConfig, train_model
+    from training.trainer import TrainConfig, parameter_dtype, resolve_device, resolve_precision, train_model
+
+    try:
+        args.precision = resolve_precision(resolve_device(args.device), args.precision)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     examples_dir = args.examples_dir or args.data_dir / "examples"
     catalog_path = args.data_dir / "catalog.csv.gz"
+    catalog_sha256 = hashlib.sha256(catalog_path.read_bytes()).hexdigest()
     catalog = pd.read_csv(catalog_path, keep_default_na=False, dtype={"asin": str, "title": str})
     tokenizer = AutoTokenizer.from_pretrained(args.model_name, local_files_only=args.local_files_only)
     if tokenizer.pad_token_id is None:
@@ -115,8 +137,15 @@ def main():
     )
     validation_dataset = RecommendationDataset(
         examples_dir / "validation.jsonl.gz", catalog, tokenizer,
-        max_examples=args.max_validation_examples, **dataset_options,
+        max_examples=args.max_validation_examples if args.validation_seed is None else None, **dataset_options,
     )
+    if (args.validation_seed is not None and args.max_validation_examples is not None
+            and args.max_validation_examples < len(validation_dataset)):
+        import numpy as np
+        indices = np.random.default_rng(args.validation_seed).choice(
+            len(validation_dataset), args.max_validation_examples, replace=False,
+        )
+        validation_dataset.examples = [validation_dataset.examples[i] for i in sorted(indices)]
     model_classes = {
         "sft": SFTRecommender, "flower": FlowerRecommender,
         "cflower": CFlowerRecommender, "two-level": LLMRecommender,
@@ -127,7 +156,7 @@ def main():
     if args.variant == "two-level":
         loss_options.update(alpha_invalid=args.alpha_invalid, alpha_new=args.alpha_new)
     model = model_classes[args.variant].from_pretrained(
-        args.model_name, local_files_only=args.local_files_only, dtype=torch.float32, **loss_options,
+        args.model_name, local_files_only=args.local_files_only, dtype=parameter_dtype(args.precision), **loss_options,
     )
     model.config.pad_token_id = tokenizer.pad_token_id
     config = TrainConfig(
@@ -138,6 +167,7 @@ def main():
         num_workers=args.num_workers, log_every=args.log_every, max_steps=args.max_steps,
         device=args.device, precision=args.precision,
         gradient_checkpointing=args.gradient_checkpointing,
+        selection_metric=args.selection_metric, num_beams=args.num_beams, save_best_only=args.save_best_only,
     )
     print(f"Training examples: {len(train_dataset):,}; validation examples: {len(validation_dataset):,}", flush=True)
     train_model(
@@ -147,10 +177,11 @@ def main():
     data_config = {
         "model_name": args.model_name, "variant": args.variant,
         "data_dir": str(args.data_dir.resolve()), "examples_dir": str(examples_dir.resolve()),
-        "catalog_path": str(catalog_path.resolve()),
+        "catalog_path": str(catalog_path.resolve()), "catalog_sha256": catalog_sha256,
         "max_length": args.max_length, "max_item_tokens": args.max_item_tokens,
         "max_train_examples": args.max_train_examples,
         "max_validation_examples": args.max_validation_examples,
+        "validation_seed": args.validation_seed,
         "eos_token_id": tokenizer.eos_token_id, "pad_token_id": tokenizer.pad_token_id,
     }
     if use_flow:
