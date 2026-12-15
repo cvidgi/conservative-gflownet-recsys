@@ -11,7 +11,7 @@ from transformers import Qwen2Config, Qwen2ForCausalLM
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from datasets.language_model import RecommendationCollator
 from models import LLMRecommender
-from scripts.run_h3 import commands, parse_args, run_dir, sweep
+from scripts.run_h3 import benchmark_trials, commands, parse_args, run_dir, sweep
 from training.flow_batch import FlowBatchBuilder
 from training.trainer import TrainConfig, train_model
 
@@ -157,3 +157,51 @@ def test_sweep_keeps_effective_batch_and_skips_failed_trials(tmp_path, monkeypat
     assert len(results) == 3 and results[0]["batch_size"] == 8
     with pytest.raises(SystemExit):
         parse_args(["--alphas", "0.1", "--benchmark-steps", "2", "--sweep-batches", "3"])
+
+
+def test_one_epoch_skips_redundant_beam_search_only_with_final_validation():
+    args = ["--alphas", "0.1", "--epochs", "1"]
+    train, evaluate = commands(parse_args(args))
+    assert train[train.index("--selection-metric") + 1] == "ce"
+    assert evaluate[evaluate.index("--split") + 1] == "validation"
+    for extra in (["--selection-metric", "ndcg@10"], ["--train-only"], ["--split", "test"]):
+        assert parse_args(args + extra).selection_metric == "ndcg@10"
+    assert parse_args(["--alphas", "0.1", "--epochs", "3"]).selection_metric == "ndcg@10"
+
+
+def test_sampler_and_accumulation_trial_options():
+    flags = ["--alphas", "0.1", "--fast", "--compile", "--batch-size", "8",
+             "--gradient-accumulation-steps", "2", "--lora-last-layers", "8", "--benchmark-steps", "2"]
+    trials = list(benchmark_trials(parse_args(flags + ["--sweep-samplers"])))
+    assert [(t.bucket_window, t.device_trie, t.cuda_graphs) for _, t in trials] == [
+        (0, False, False), (256, False, False), (256, True, False), (256, True, True)]
+    for _, trial in trials:
+        cmd, = commands(trial)
+        assert "--compile" in cmd and cmd[cmd.index("--lora-last-layers")+1] == 8
+        assert ("--cuda-graphs" in cmd) == trial.cuda_graphs
+        assert ("--device-trie" in cmd) == trial.device_trie
+        assert ("--bucket-window" in cmd) == bool(trial.bucket_window)
+    trials = list(benchmark_trials(parse_args(flags + ["--sweep-accumulations", "2", "4", "8"])))
+    assert [t.batch_size*t.gradient_accumulation_steps for _, t in trials] == [16, 32, 64]
+    assert parse_args(flags + ["--cuda-graphs"]).device_trie
+    for extra in (["--bucket-window", "8"], ["--sweep-accumulations", "2", "0"],
+                  ["--sweep-samplers", "--device-trie"], ["--device", "cpu", "--cuda-graphs"]):
+        with pytest.raises(SystemExit):
+            parse_args(flags + extra)
+
+
+def test_accumulation_sweep_ranks_throughput_not_step_time(tmp_path, monkeypatch):
+    args = parse_args(["--alphas", "1", "--fast", "--benchmark-steps", "2",
+                       "--sweep-accumulations", "2", "4", "--output-dir", str(tmp_path)])
+
+    def run(trial):
+        out = run_dir(trial, 1.0)
+        out.mkdir(parents=True)
+        count = trial.gradient_accumulation_steps
+        (out / "profile.json").write_text(json.dumps({
+            "examples_per_second": count * 4 / (count+1), "mean_step_seconds": count+1, "stage_percent": {},
+        }))
+
+    monkeypatch.setattr("scripts.run_h3.run", run)
+    sweep(args)
+    assert json.loads((tmp_path / "benchmark.json").read_text())[0]["accumulation"] == 4

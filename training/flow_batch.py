@@ -15,7 +15,8 @@ from .sampler import sample_trie_paths
 class FlowBatchBuilder:
     """Use a fixed train reward table and sample one trajectory per prompt."""
 
-    def __init__(self, tokenizer, item_tokens, train_counts, *, max_length=1024, fast_sampler=False):
+    def __init__(self, tokenizer, item_tokens, train_counts, *, max_length=1024, fast_sampler=False,
+                 device_trie=False, cuda_graphs=False):
         self.eos_id = tokenizer.eos_token_id
         self.pad_id = tokenizer.pad_token_id
         if self.eos_id is None:
@@ -42,6 +43,9 @@ class FlowBatchBuilder:
         self.catalog_trie = build_trie(paths.values())
         self.support_builder = SupportBuilder(self.train_trie, self.catalog_trie)
         self.fast_sampler = fast_sampler
+        self.device_trie = device_trie or cuda_graphs
+        self.cuda_graphs = cuda_graphs
+        self._device_sampler = None
         self.max_item_length = max(map(len, train_paths))
         self.max_length = max_length
 
@@ -56,6 +60,15 @@ class FlowBatchBuilder:
 
     @torch.no_grad()
     def _sample_paths(self, model, prompt_ids, prompt_mask):
+        if self.device_trie:
+            from .static_decode import DeviceSampler
+
+            if (self._device_sampler is None
+                    or self._device_sampler.decode.decoder is not model.backbone.get_decoder()
+                    or self._device_sampler.decode.ids.device != prompt_ids.device):
+                self._device_sampler = DeviceSampler(model, prompt_ids, self.train_trie, self.eos_id,
+                                                     self.max_length, cuda_graphs=self.cuda_graphs)
+            return self._device_sampler(model, prompt_ids, prompt_mask)
         if self.fast_sampler:
             paths = sample_trie_paths(model, prompt_ids, prompt_mask, self.train_trie, self.eos_id)
             if paths is not None:

@@ -124,6 +124,8 @@ def main():
         args.precision = resolve_precision(device, args.precision)
         if args.offload_adam_gib and device.type != "cuda":
             parser.error("--offload-adam-gib requires CUDA")
+        if args.cuda_graphs and device.type != "cuda":
+            parser.error("--cuda-graphs requires CUDA")
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -142,7 +144,8 @@ def main():
 
         train_counts = catalog.set_index("item_id")["train_count"].to_dict()
         flow_batch_builder = FlowBatchBuilder(tokenizer, item_tokens, train_counts, max_length=args.max_length,
-                                              fast_sampler=args.fast_sampler)
+                                              fast_sampler=args.fast_sampler, device_trie=args.device_trie,
+                                              cuda_graphs=args.cuda_graphs)
         answer_token_budget = max(map(len, item_tokens.values()))
     dataset_options = {
         "item_tokens": item_tokens, "max_length": args.max_length,
@@ -174,7 +177,7 @@ def main():
         loss_options.update(alpha_invalid=args.alpha_invalid, alpha_new=args.alpha_new)
     model = model_classes[args.variant].from_pretrained(
         args.model_name, local_files_only=args.local_files_only, dtype=parameter_dtype(args.precision), **loss_options,
-        **({"attn_implementation": "sdpa"} if args.share_prompt else {}),
+        **({"attn_implementation": "sdpa"} if args.share_prompt or args.device_trie else {}),
     )
     model.config.pad_token_id = tokenizer.pad_token_id
     config = TrainConfig(
@@ -188,6 +191,8 @@ def main():
         offload_adam_gib=args.offload_adam_gib,
         lora=args.lora, lora_rank=args.lora_rank, lora_alpha=args.lora_alpha,
         lora_targets=tuple(args.lora_targets), lora_dropout=args.lora_dropout,
+        lora_last_layers=args.lora_last_layers, bucket_window=args.bucket_window,
+        device_trie=args.device_trie, cuda_graphs=args.cuda_graphs,
         compile_backend=args.compile_backend if args.compile else None,
         share_prompt=args.share_prompt, fast_sampler=args.fast_sampler,
         benchmark_steps=args.benchmark_steps, benchmark_warmup=args.benchmark_warmup,

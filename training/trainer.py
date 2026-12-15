@@ -17,6 +17,7 @@ from datasets.language_model import RecommendationCollator, UpdateCollator
 from decoding import beam_recommend, build_trie
 from metrics import list_rank, rank_metrics
 from .benchmark import StepProfiler
+from .bucketing import LengthBucketBatchSampler
 
 
 @dataclass
@@ -44,6 +45,10 @@ class TrainConfig:
     lora_alpha: int = 16
     lora_targets: tuple = ("q_proj", "v_proj")
     lora_dropout: float = 0.0
+    lora_last_layers: Optional[int] = None
+    bucket_window: int = 0
+    device_trie: bool = False
+    cuda_graphs: bool = False
     share_prompt: bool = False
     fast_sampler: bool = False
     compile_backend: Optional[str] = None
@@ -86,11 +91,11 @@ def parameter_dtype(precision):
     return torch.bfloat16 if precision == "full-bf16" else torch.float32
 
 
-def _autocast(device, precision):
+def _autocast(device, precision, *, cache_enabled=None):
     if precision == "float16":
-        return torch.autocast(device_type=device.type, dtype=torch.float16)
+        return torch.autocast(device_type=device.type, dtype=torch.float16, cache_enabled=cache_enabled)
     if precision == "bfloat16" or (precision == "full-bf16" and device.type == "cuda"):
-        return torch.autocast(device_type=device.type, dtype=torch.bfloat16)
+        return torch.autocast(device_type=device.type, dtype=torch.bfloat16, cache_enabled=cache_enabled)
     return nullcontext()
 
 
@@ -275,7 +280,7 @@ def train_model(
         from models.adapters import apply_lora
 
         apply_lora(model, rank=config.lora_rank, alpha=config.lora_alpha,
-                   targets=config.lora_targets, dropout=config.lora_dropout)
+                   targets=config.lora_targets, dropout=config.lora_dropout, last_layers=config.lora_last_layers)
     if config.gradient_checkpointing:
         # With a frozen embedding layer the reentrant variant loses adapter gradients.
         model.backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -286,10 +291,17 @@ def train_model(
     train_collator = UpdateCollator(collator, config.batch_size) if grouped else collator
     loader_options = dict(num_workers=config.num_workers, pin_memory=device.type == "cuda",
                           persistent_workers=config.num_workers > 0)
-    train_loader = DataLoader(
-        train_dataset, batch_size=config.batch_size * (config.gradient_accumulation_steps if grouped else 1),
-        shuffle=True, collate_fn=train_collator, generator=generator, **loader_options,
-    )
+    loader_batch = config.batch_size * (config.gradient_accumulation_steps if grouped else 1)
+    if config.bucket_window:
+        if not grouped:
+            raise ValueError("Length bucketing requires grouped sampling")
+        batches = LengthBucketBatchSampler(train_dataset, batch_size=loader_batch,
+                                           window_size=config.bucket_window, generator=generator)
+        batching = dict(batch_sampler=batches)
+    else:
+        batching = dict(batch_size=loader_batch, shuffle=True)
+    train_loader = DataLoader(train_dataset, collate_fn=train_collator, generator=generator,
+                              **batching, **loader_options)
     validation_loader = None
     if validation_dataset is not None:
         validation_loader = DataLoader(
@@ -316,7 +328,8 @@ def train_model(
     trainable = sum(p.numel() for p in parameters)
     print(f"Trainable parameters: {trainable:,} / {sum(p.numel() for p in model.parameters()):,}, "
           f"LoRA={config.lora}, compile={config.compile_backend}, "
-          f"fast_sampler={grouped}, share_prompt={config.share_prompt}", flush=True)
+          f"fast_sampler={grouped}, share_prompt={config.share_prompt}, bucket_window={config.bucket_window}, "
+          f"device_trie={config.device_trie}, cuda_graphs={config.cuda_graphs}", flush=True)
     print(f"Training on {device}, precision={precision}, base={parameter_dtype(precision)}, "
           f"trainable={parameters[0].dtype}, "
           f"batch={config.batch_size}, accumulation={config.gradient_accumulation_steps}, "
@@ -342,7 +355,8 @@ def train_model(
             if profiler:
                 profiler.mark("data")
             if grouped:
-                with _autocast(device, precision):
+                # Graph replay must recast the current FP32 adapters each step.
+                with _autocast(device, precision, cache_enabled=False if config.cuda_graphs else None):
                     paths = flow_batch_builder.sample_group(model, group, device)
                 if profiler:
                     profiler.mark("sampling")

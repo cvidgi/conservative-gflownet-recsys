@@ -42,11 +42,16 @@ def parse_args(argv=None):
     p.add_argument("--precision", choices=PRECISIONS, default="bf16",
                    help="bf16 trains BF16 weights. float32 trains in FP32. amp-bf16 and float16 use FP32 weights.")
     p.add_argument("--fast", action="store_true",
-                   help="LoRA, shared prompt, fast sampler, batch 4 x 4, no checkpointing. Add --compile separately.")
+                   help="LoRA, grouped prompts, fast sampler, batch 4 x 4, no checkpointing. Add --compile separately.")
     add_speed_options(p)
-    p.add_argument("--sweep-batches", type=int, nargs="+", metavar="N",
-                   help="Benchmark microbatch sizes at a fixed effective batch. With --compile test both modes.")
-    p.set_defaults(fast_sampler=None, share_prompt=None)
+    sweeps = p.add_mutually_exclusive_group()
+    sweeps.add_argument("--sweep-batches", type=int, nargs="+", metavar="N",
+                        help="Benchmark microbatch sizes at a fixed effective batch. With --compile test both modes.")
+    sweeps.add_argument("--sweep-accumulations", type=int, nargs="+", metavar="N",
+                        help="Compare examples/s at different effective batches with fixed microbatch.")
+    sweeps.add_argument("--sweep-samplers", action="store_true",
+                        help="Compare original fast mode, bucketing, device trie and (on CUDA) graph replay.")
+    p.set_defaults(fast_sampler=None, share_prompt=None, bucket_window=None)
     p.add_argument("--batch-size", type=int, help="Default 1, or 4 with --fast.")
     p.add_argument("--gradient-accumulation-steps", type=int, help="Default 16, or 4 with --fast.")
     p.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=None)
@@ -64,7 +69,8 @@ def parse_args(argv=None):
     p.add_argument("--max-item-tokens", type=int, default=136)
     p.add_argument("--num-beams", type=int, default=10)
     p.add_argument("--log-every", type=int, default=10)
-    p.add_argument("--selection-metric", choices=("ndcg@10", "ce"), default="ndcg@10")
+    p.add_argument("--selection-metric", choices=("ndcg@10", "ce"),
+                   help="Defaults to NDCG@10, or CE for one epoch followed by final validation.")
     p.add_argument("--split", choices=("validation", "test"), default="validation",
                    help="Evaluation only. Checkpoint selection always uses validation.")
     mode = p.add_mutually_exclusive_group()
@@ -79,9 +85,15 @@ def parse_args(argv=None):
                          ("gradient_checkpointing", not args.fast)):
         if getattr(args, key) is None:
             setattr(args, key, default)
-    check_speed_options(p, args)
     if args.benchmark_steps:
         args.train_only = True
+    if args.selection_metric is None:
+        single = args.epochs == 1 and not args.train_only and args.split == "validation"
+        args.selection_metric = "ce" if single else "ndcg@10"
+    if args.bucket_window is None:
+        args.bucket_window = max(256, args.batch_size * args.gradient_accumulation_steps) if (
+            args.fast and args.fast_sampler) else 0
+    check_speed_options(p, args)
     if not 0 <= args.offload_adam_gib < math.inf:
         p.error("--offload-adam-gib must be finite and nonnegative")
     if not math.isfinite(args.alpha_invalid) or args.alpha_invalid <= 0:
@@ -98,9 +110,18 @@ def parse_args(argv=None):
                                             args.log_every, args.max_length, args.max_item_tokens, args.max_steps,
                                             args.max_train_examples, args.max_validation_examples)):
         p.error("lengths, batch, step and example counts must be positive")
-    if args.sweep_batches:
+    if args.sweep_batches or args.sweep_accumulations or args.sweep_samplers:
         if not args.benchmark_steps or len(args.alphas) != 1:
-            p.error("--sweep-batches requires --benchmark-steps and one alpha")
+            p.error("Benchmark sweeps require --benchmark-steps and one alpha")
+    if args.sweep_samplers and (not args.bucket_window or args.device_trie):
+        p.error("--sweep-samplers needs bucketing enabled and chooses --device-trie and --cuda-graphs itself")
+    if args.sweep_accumulations:
+        counts = args.sweep_accumulations
+        if min(counts) < 1 or len(set(counts)) != len(counts):
+            p.error("Accumulation counts must be distinct and positive")
+        if args.bucket_window and args.batch_size * max(counts) > args.bucket_window:
+            p.error("Increase --bucket-window to fit the largest effective batch")
+    if args.sweep_batches:
         effective = args.batch_size * args.gradient_accumulation_steps
         if (len(set(args.sweep_batches)) != len(args.sweep_batches)
                 or any(n < 1 or effective % n for n in args.sweep_batches)):
@@ -140,10 +161,18 @@ def commands(args):
             if args.lora:
                 cmd.extend(["--lora", "--lora-rank", args.lora_rank, "--lora-alpha", args.lora_alpha,
                             "--lora-dropout", args.lora_dropout, "--lora-targets", *args.lora_targets])
+                if args.lora_last_layers is not None:
+                    cmd.extend(["--lora-last-layers", args.lora_last_layers])
             if args.compile:
                 cmd.extend(["--compile", "--compile-backend", args.compile_backend])
             if args.fast_sampler:
                 cmd.append("--fast-sampler")
+            if args.bucket_window:
+                cmd.extend(["--bucket-window", args.bucket_window])
+            if args.device_trie:
+                cmd.append("--device-trie")
+            if args.cuda_graphs:
+                cmd.append("--cuda-graphs")
             if args.share_prompt:
                 cmd.append("--share-prompt")
             if args.benchmark_steps:
@@ -213,50 +242,79 @@ def run(args):
             subprocess.run(argv, check=True)
 
 
+def benchmark_trials(args):
+    """Change one aspect of training at a time."""
+    if args.sweep_samplers:
+        modes = [("original", 0, False, False), ("bucket", args.bucket_window, False, False),
+                 ("device_trie", args.bucket_window, True, False)]
+        if args.device.startswith("cuda"):
+            modes.append(("cuda_graphs", args.bucket_window, True, True))
+        for label, window, trie, graphs in modes:
+            trial = copy(args)
+            trial.bucket_window, trial.device_trie, trial.cuda_graphs = window, trie, graphs
+            yield label, trial
+    elif args.sweep_accumulations:
+        for count in args.sweep_accumulations:
+            trial = copy(args)
+            trial.gradient_accumulation_steps = count
+            yield f"accumulation_{count}", trial
+    else:
+        effective = args.batch_size * args.gradient_accumulation_steps
+        for batch in args.sweep_batches:
+            for compile_model in ([False, True] if args.compile else [False]):
+                trial = copy(args)
+                trial.batch_size = batch
+                trial.gradient_accumulation_steps = effective // batch
+                trial.compile = compile_model
+                yield f"batch_{batch}" + ("_compiled" if compile_model else ""), trial
+
+
 def sweep(args):
     """Run each candidate in a fresh process, so even CUDA OOM is isolated."""
-    effective = args.batch_size * args.gradient_accumulation_steps
     results = []
-    for batch in args.sweep_batches:
-        for compile_model in ([False, True] if args.compile else [False]):
-            trial = copy(args)
-            trial.batch_size = batch
-            trial.gradient_accumulation_steps = effective // batch
-            trial.compile = compile_model
-            label = f"batch_{batch}" + ("_compiled" if compile_model else "")
-            trial.output_dir = args.output_dir / label
-            try:
-                run(trial)
-            except subprocess.CalledProcessError as exc:
-                if exc.returncode in (-2, 130):
-                    raise
-                print(f"{label} failed (exit {exc.returncode}), skipping", file=sys.stderr)
-                continue
-            if not args.dry_run:
-                path = run_dir(trial, args.alphas[0]) / "profile.json"
-                report = json.loads(path.read_text(encoding="utf-8"))
-                results.append(dict(batch_size=batch, accumulation=effective // batch, compile=compile_model,
-                                    examples_per_second=report["examples_per_second"],
-                                    mean_step_seconds=report["mean_step_seconds"],
-                                    peak_allocated_gib=report.get("peak_allocated_gib"),
-                                    stage_percent=report["stage_percent"]))
+    for label, trial in benchmark_trials(args):
+        trial.output_dir = args.output_dir / label
+        try:
+            run(trial)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode in (-2, 130):
+                raise
+            print(f"{label} failed (exit {exc.returncode}), skipping", file=sys.stderr)
+            continue
+        if not args.dry_run:
+            path = run_dir(trial, args.alphas[0]) / "profile.json"
+            report = json.loads(path.read_text(encoding="utf-8"))
+            results.append(dict(trial=label, batch_size=trial.batch_size,
+                                accumulation=trial.gradient_accumulation_steps, compile=trial.compile,
+                                bucket_window=trial.bucket_window, device_trie=trial.device_trie,
+                                cuda_graphs=trial.cuda_graphs, examples_per_second=report["examples_per_second"],
+                                mean_step_seconds=report["mean_step_seconds"],
+                                peak_allocated_gib=report.get("peak_allocated_gib"),
+                                stage_percent=report["stage_percent"]))
     if args.dry_run:
         return
     if not results:
         sys.exit("No benchmark completed successfully")
-    results.sort(key=lambda result: result["mean_step_seconds"])
+    results.sort(key=lambda result: result["examples_per_second"], reverse=True)
     (args.output_dir / "benchmark.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-    for trial in results:
-        print(json.dumps(trial))
+    for result in results:
+        print(json.dumps(result))
     best = results[0]
-    print(f"Fastest successful trial: --batch-size {best['batch_size']} "
-          f"--gradient-accumulation-steps {best['accumulation']}" + (" --compile" if best["compile"] else ""))
+    flags = [f"--batch-size {best['batch_size']}", f"--gradient-accumulation-steps {best['accumulation']}",
+             f"--bucket-window {best['bucket_window']}"]
+    if best["compile"]:
+        flags.append("--compile")
+    if best["cuda_graphs"]:
+        flags.append("--cuda-graphs")
+    elif best["device_trie"]:
+        flags.append("--device-trie")
+    print("Fastest successful trial: " + " ".join(flags))
 
 
 def main():
     args = parse_args()
     try:
-        if args.sweep_batches:
+        if args.sweep_batches or args.sweep_accumulations or args.sweep_samplers:
             sweep(args)
         else:
             run(args)

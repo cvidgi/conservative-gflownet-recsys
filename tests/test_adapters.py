@@ -14,10 +14,10 @@ from models import LLMRecommender
 from models.adapters import apply_lora, load_for_evaluation
 
 
-def tiny_qwen():
+def tiny_qwen(layers=1):
     torch.manual_seed(17)
     return Qwen2ForCausalLM(Qwen2Config(
-        vocab_size=16, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+        vocab_size=16, hidden_size=16, intermediate_size=32, num_hidden_layers=layers,
         num_attention_heads=2, num_key_value_heads=1, max_position_embeddings=32,
         eos_token_id=1, pad_token_id=0,
     ))
@@ -32,25 +32,35 @@ def test_full_checkpoint_still_loads(tmp_path):
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_lora_update_and_offline_reload(tmp_path, dtype):
+@pytest.mark.parametrize("last_layers,targets", [
+    (None, ["q_proj", "v_proj"]), (2, ["q_proj", "v_proj"]), (1, ["all-linear"]),
+])
+def test_lora_update_and_offline_reload(tmp_path, dtype, last_layers, targets):
     pytest.importorskip("peft")
     base, adapter = tmp_path / "base", tmp_path / "adapter"
-    tiny_qwen().save_pretrained(base)
+    tiny_qwen(layers=3).save_pretrained(base)
     model = LLMRecommender.from_pretrained(
         str(base), beta=0.0, local_files_only=True, dtype=dtype,
     )
     ids = torch.tensor([[3, 4, 5, 6, 1]])
     initial = model.eval()(ids)["logits"].detach()
-    apply_lora(model, rank=2, alpha=4)
+    apply_lora(model, rank=2, alpha=4, last_layers=last_layers, targets=targets)
     assert model._supports_suffix
     trainable = [p for p in model.parameters() if p.requires_grad]
-    assert len(trainable) == 4  # A and B on each of q_proj and v_proj.
+    n = last_layers or 3
+    assert len(trainable) == 2 * n * (7 if targets == ["all-linear"] else 2)
     for name, p in model.named_parameters():
         assert p.requires_grad == ("lora_" in name)
         assert p.dtype == (torch.float32 if p.requires_grad else dtype)
     model.backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     optimizer = torch.optim.AdamW(trainable, lr=0.02)
+    grad_flags = []
+    hooks = [layer.register_forward_hook(lambda _, args, out: grad_flags.append(out.requires_grad))
+             for layer in model.backbone.get_decoder().layers]
     loss = model.train()(ids, labels=torch.tensor([[-100, -100, -100, 6, 1]]), loss_only=True)["loss"]
+    for hook in hooks:
+        hook.remove()
+    assert grad_flags == [False] * (3 - n) + [True] * n
     loss.backward()
     assert all(p.grad is not None and p.grad.isfinite().all() for p in trainable)
     optimizer.step()
@@ -63,6 +73,7 @@ def test_lora_update_and_offline_reload(tmp_path, dtype):
     assert not (adapter / "model.safetensors").exists()
     config = json.loads((adapter / "adapter_config.json").read_text())
     assert Path(config["base_model_name_or_path"]) == base.resolve()
+    assert config["layers_to_transform"] == (list(range(3 - n, 3)) if last_layers else None)
     restored = load_for_evaluation(adapter, dtype=dtype, local_files_only=True)
     assert not restored.training and restored._supports_suffix
     torch.testing.assert_close(restored(ids)["logits"], expected)
@@ -75,6 +86,11 @@ def test_typo_in_part_of_target_list_is_rejected():
     model = LLMRecommender(tiny_qwen())
     with pytest.raises(ValueError, match="typo"):
         apply_lora(model, targets=["q_proj", "typo"])
+    for bad in (0, -1, 2, 0.5, True):
+        with pytest.raises(ValueError, match="last-layers"):
+            apply_lora(model, last_layers=bad)
+    with pytest.raises(ValueError, match="lm_head"):
+        apply_lora(model, targets=["q_proj", "lm_head"], last_layers=1)
     apply_lora(model, targets=["all-linear"])
     assert any("up_proj.lora_" in k for k, p in model.named_parameters() if p.requires_grad)
     assert not model.backbone.get_output_embeddings().weight.requires_grad
