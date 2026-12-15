@@ -66,6 +66,8 @@ def main():
                         default="auto", help="bfloat16/float16 use AMP and FP32 weights. "
                         "full-bf16 stores weights, gradients and AdamW moments in BF16.")
     parser.add_argument("--gradient-checkpointing", action="store_true")
+    parser.add_argument("--offload-adam-gib", type=float, default=0.0,
+                        help="GiB of AdamW moments to keep in CPU RAM between CUDA updates (0 disables).")
     parser.add_argument("--selection-metric", choices=("ce", "ndcg@10"), default="ce")
     parser.add_argument("--num-beams", type=int, default=10, help="Beam width for constrained validation.")
     parser.add_argument("--validation-seed", type=int,
@@ -74,6 +76,8 @@ def main():
                         help="Save best weights and tokenizer only, without optimizer state.")
     args = parser.parse_args()
     use_flow = args.variant != "sft"
+    if not 0 <= args.offload_adam_gib < math.inf:
+        parser.error("--offload-adam-gib must be finite and nonnegative")
     if args.selection_metric == "ndcg@10" and args.num_beams < 10:
         parser.error("--num-beams must be at least 10 for NDCG@10")
     if any(n is not None and n < 1 for n in (args.max_train_examples, args.max_validation_examples,
@@ -107,7 +111,10 @@ def main():
     from training.trainer import TrainConfig, parameter_dtype, resolve_device, resolve_precision, train_model
 
     try:
-        args.precision = resolve_precision(resolve_device(args.device), args.precision)
+        device = resolve_device(args.device)
+        args.precision = resolve_precision(device, args.precision)
+        if args.offload_adam_gib and device.type != "cuda":
+            parser.error("--offload-adam-gib requires CUDA")
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -167,6 +174,7 @@ def main():
         num_workers=args.num_workers, log_every=args.log_every, max_steps=args.max_steps,
         device=args.device, precision=args.precision,
         gradient_checkpointing=args.gradient_checkpointing,
+        offload_adam_gib=args.offload_adam_gib,
         selection_metric=args.selection_metric, num_beams=args.num_beams, save_best_only=args.save_best_only,
     )
     print(f"Training examples: {len(train_dataset):,}; validation examples: {len(validation_dataset):,}", flush=True)

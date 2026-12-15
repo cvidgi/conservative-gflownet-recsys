@@ -37,6 +37,8 @@ def parse_args(argv=None):
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--gradient-accumulation-steps", type=int, default=16)
     p.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--offload-adam-gib", type=float, default=0.0,
+                   help="GiB of AdamW moments to move to CPU between CUDA updates. Try 2 on a 16 GiB GPU.")
     p.add_argument("--learning-rate", type=float, default=2e-5)
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--seed", type=int, default=42, help="Same training seed for each selected alpha.")
@@ -56,6 +58,8 @@ def parse_args(argv=None):
     mode.add_argument("--eval-only", action="store_true", help="Use existing best checkpoints.")
     p.add_argument("--dry-run", action="store_true", help="Print all commands without loading data or models.")
     args = p.parse_args(argv)
+    if not 0 <= args.offload_adam_gib < math.inf:
+        p.error("--offload-adam-gib must be finite and nonnegative")
     if not math.isfinite(args.alpha_invalid) or args.alpha_invalid <= 0:
         p.error("--alpha-invalid must be finite and positive")
     if any(not 0 <= a <= args.alpha_invalid for a in args.alphas):
@@ -104,6 +108,8 @@ def commands(args):
                 cmd.extend(["--alpha-new", alpha])
             if args.gradient_checkpointing:
                 cmd.append("--gradient-checkpointing")
+            if args.offload_adam_gib:
+                cmd.extend(["--offload-adam-gib", args.offload_adam_gib])
             if args.local_files_only:
                 cmd.append("--local-files-only")
             for flag, limit in (("--max-steps", args.max_steps), ("--max-train-examples", args.max_train_examples),

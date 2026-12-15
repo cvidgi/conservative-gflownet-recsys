@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from models import LLMRecommender
 from scripts.run_h3 import commands, main, parse_args, run_dir
 from training.flow_batch import FlowBatchBuilder
-from training.trainer import TrainConfig, train_model
+from training.trainer import TrainConfig, _adam_offload_parameters, _move_adam_moments, train_model
 
 
 def option(cmd, key):
@@ -52,6 +52,49 @@ def test_single_alpha_no_implicit_baseline(precision, training):
 def test_bad_alpha_rejected_before_launch(values):
     with pytest.raises(SystemExit):
         parse_args(["--alphas", *values])
+
+
+def test_offload_option_is_training_only():
+    plan = list(commands(parse_args(["--alphas", "1", "0.1", "--offload-adam-gib", "2"])))
+    for cmd in plan:
+        if cmd[1].name == "train_recommender.py":
+            assert option(cmd, "--offload-adam-gib") == 2
+        else:
+            assert "--offload-adam-gib" not in cmd
+    for value in ("-1", "nan", "inf"):
+        with pytest.raises(SystemExit):
+            parse_args(["--alphas", "0.1", "--offload-adam-gib", value])
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(), reason="needs CUDA BF16"))])
+def test_adam_offload_keeps_updates_and_step_counter(device):
+    params = [torch.nn.Parameter(torch.ones(n, device=device, dtype=torch.bfloat16)) for n in (3, 32, 8)]
+    ref = [torch.nn.Parameter(p.detach().clone()) for p in params]
+    opt = torch.optim.AdamW(params, fused=True, foreach=False, lr=0.01)
+    control = torch.optim.AdamW(ref, fused=True, foreach=False, lr=0.01)
+    assert _adam_offload_parameters(params, 0) == []
+    selected = _adam_offload_parameters(params, 130 / 2**30)
+    assert [p.numel() for p in selected] == [32, 8]
+    assert _move_adam_moments(opt, selected, to_cpu=False) == 0
+    assert not opt.state
+    for step in range(3):
+        for p, r in zip(params, ref):
+            r.grad = torch.full_like(r, step + 1.)
+            p.grad = r.grad.clone()
+        _move_adam_moments(opt, selected, to_cpu=False)
+        opt.step()
+        control.step()
+        assert _move_adam_moments(opt, selected, to_cpu=True) == 160
+        for i, (p, r) in enumerate(zip(params, ref)):
+            assert torch.equal(p, r)
+            assert opt.state[p]["step"].device == p.device
+            assert opt.state[p]["step"].item() == step + 1
+            for key in ("exp_avg", "exp_avg_sq"):
+                moment = opt.state[p][key]
+                assert moment.device.type == ("cpu" if i else device)
+                assert moment.dtype == p.dtype
+                assert torch.equal(moment.cpu(), control.state[r][key].cpu())
 
 
 def test_eval_only_guards_against_mixing_holdout_and_natural(tmp_path, monkeypatch):

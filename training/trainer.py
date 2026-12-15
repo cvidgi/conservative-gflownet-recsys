@@ -37,6 +37,7 @@ class TrainConfig:
     selection_metric: str = "ce"
     num_beams: int = 10
     save_best_only: bool = False
+    offload_adam_gib: float = 0.0
 
 
 def resolve_device(name="auto"):
@@ -183,6 +184,34 @@ def _weight_sample(parameters):
     return torch.cat([p.detach()[p.shape[0] // 2, :256] for p in matrices[::4]])
 
 
+def _adam_offload_parameters(parameters, gib):
+    """Pick whole moment pairs, largest first to minimize the number of transfers."""
+    if not 0 <= gib < math.inf:
+        raise ValueError("offload_adam_gib must be finite and nonnegative")
+    if not gib:
+        return []
+    selected, remaining = [], gib * 2**30
+    for p in sorted(parameters, key=lambda p: p.nbytes, reverse=True):
+        selected.append(p)
+        remaining -= 2 * p.nbytes
+        if remaining <= 0:
+            break
+    return selected
+
+
+def _move_adam_moments(optimizer, parameters, *, to_cpu):
+    """Move AdamW's moments only. The fused optimizer keeps its step counter on the GPU."""
+    size = 0
+    for p in parameters:
+        state = optimizer.state.get(p)
+        if not state:  # AdamW initializes state lazily on the first update.
+            continue
+        for key in ("exp_avg", "exp_avg_sq"):
+            state[key] = state[key].to("cpu" if to_cpu else p.device)
+            size += state[key].nbytes
+    return size
+
+
 def train_model(
     model, tokenizer, train_dataset, validation_dataset=None, *, output_dir,
     config=None, flow_batch_builder=None,
@@ -211,6 +240,8 @@ def train_model(
         raise ValueError("NDCG@10 requires validation data and at least 10 beams")
     device = resolve_device(config.device)
     precision = resolve_precision(device, config.precision)
+    if config.offload_adam_gib and device.type != "cuda":
+        raise ValueError("AdamW CPU offload requires training on CUDA")
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     output_dir = Path(output_dir)
@@ -233,6 +264,7 @@ def train_model(
             collate_fn=collator, num_workers=config.num_workers,
         )
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    offload = _adam_offload_parameters(parameters, config.offload_adam_gib)
     # Full BF16 keeps the parameters, gradients and both Adam moments in BF16.
     # The fused CUDA update avoids a model-sized list of temporary tensors.
     adam_options = {"foreach": False, "fused": True} if precision == "full-bf16" else {}
@@ -253,7 +285,8 @@ def train_model(
     history, global_step, best_score = [], 0, -math.inf
     print(f"Training on {device}, precision={precision}, weights={parameters[0].dtype}, "
           f"batch={config.batch_size}, accumulation={config.gradient_accumulation_steps}, "
-          f"checkpointing={config.gradient_checkpointing}, optimizer steps={total_steps}", flush=True)
+          f"checkpointing={config.gradient_checkpointing}, optimizer steps={total_steps}, "
+          f"AdamW offload target={config.offload_adam_gib:g} GiB", flush=True)
     started = monotonic()
     for epoch in range(1, config.epochs + 1):
         model.train()
@@ -296,7 +329,13 @@ def train_model(
             sample = _weight_sample(parameters) if log_step and precision == "full-bf16" else None
             lr = optimizer.param_groups[0]["lr"]
             previous_scale = scaler.get_scale()
+            # Keep moments off the GPU throughout all accumulation microbatches.
+            # Only the update needs them, after backward has freed its temporaries.
+            if offload:
+                _move_adam_moments(optimizer, offload, to_cpu=False)
             scaler.step(optimizer)
+            if offload:
+                offloaded_bytes = _move_adam_moments(optimizer, offload, to_cpu=True)
             scaler.update()
             if scaler.get_scale() < previous_scale:
                 print("FP16 overflow: skipped update and reduced loss scale", flush=True)
@@ -311,6 +350,9 @@ def train_model(
                 }
                 if sample is not None:
                     stats["sample_changed_fraction"] = (_weight_sample(parameters) != sample).float().mean().item()
+                if offload:
+                    stats["adam_offloaded_gib"] = round(offloaded_bytes / 2**30, 3)
+                    stats["allocated_after_offload_gib"] = round(torch.cuda.memory_allocated(device) / 2**30, 3)
                 print(json.dumps(stats), flush=True)
                 with (output_dir / "steps.jsonl").open("a", encoding="utf-8") as log:
                     print(json.dumps(stats), file=log)
