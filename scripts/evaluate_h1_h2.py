@@ -79,6 +79,7 @@ def main():
     import numpy as np
     import pandas as pd
     import torch
+    from tqdm import tqdm
     from transformers import AutoTokenizer, GenerationConfig
 
     from datasets.language_model import RecommendationCollator, RecommendationDataset, encode_catalog
@@ -139,7 +140,9 @@ def main():
     prompts = hashlib.sha256()
     print(f"Examples: {len(dataset):,}; catalog items: {len(paths):,}; "
           f"catalog-ranked users: {len(catalog_users):,}; device: {device}", flush=True)
-    for start in range(0, len(dataset), args.batch_size):
+    batches = tqdm(range(0, len(dataset), args.batch_size), desc=f"Evaluate {args.split}",
+                   unit="batch", dynamic_ncols=True, disable=None)
+    for start in batches:
         positions = range(start, min(start + args.batch_size, len(dataset)))
         encoded = [dataset[position] for position in positions]
         batch = collator(encoded)
@@ -168,7 +171,8 @@ def main():
                 rank = int((scores > scores[item_index[target]]).sum()) + 1
                 record.update({f"catalog_{name}": value for name, value in rank_metrics(rank, args.ks).items()})
             records.append(record)
-        print(f"{len(records):,}/{len(dataset):,} examples", flush=True)
+        if batches.disable or not sys.stdout.isatty():
+            print(f"{len(records):,}/{len(dataset):,} examples", flush=True)
 
     args.output_dir.mkdir(parents=True, exist_ok=False)
     frame = pd.DataFrame(records)

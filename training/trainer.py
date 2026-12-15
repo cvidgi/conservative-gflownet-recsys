@@ -3,6 +3,7 @@
 import json
 import math
 import random
+import sys
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from itertools import islice
@@ -12,6 +13,7 @@ from typing import Optional
 
 import torch
 from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 from datasets.language_model import RecommendationCollator, UpdateCollator
 from decoding import beam_recommend, build_trie
@@ -110,7 +112,7 @@ def evaluate_sft(model, loader, device, precision="float32"):
     model.eval()
     loss_sum, token_count = 0.0, 0
     try:
-        for batch in loader:
+        for batch in tqdm(loader, desc="Validation CE", unit="batch", dynamic_ncols=True, disable=None):
             tokens = (batch["labels"][:, 1:] != -100).sum().item()
             batch = _to_device(batch, device)
             with _autocast(device, precision):
@@ -143,7 +145,7 @@ def evaluate_ndcg10(model, loader, device, tokenizer, num_beams, trie=None):
     try:
         # Match the standalone evaluator, including its neutral generation settings.
         model.backbone.generation_config = GenerationConfig(eos_token_id=eos, pad_token_id=pad)
-        for batch in loader:
+        for batch in tqdm(loader, desc="Validation NDCG@10", unit="batch", dynamic_ncols=True, disable=None):
             recommendations = beam_recommend(
                 model, batch["prompt_input_ids"].to(device), batch["prompt_attention_mask"].to(device),
                 items, k=10, num_beams=num_beams, max_new_tokens=max_tokens,
@@ -181,6 +183,19 @@ def _save_checkpoint(directory, model, tokenizer, optimizer, scheduler, config, 
         "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
         "loader_rng": generator.get_state(),
     }, directory / "training_state.pt")
+
+
+def _training_postfix(stats, width):
+    """Reuse logged values so progress updates never synchronize the GPU."""
+    fields = [f"sft={stats['sft_loss']:.3g}"]
+    if stats["flow_loss"] is not None:
+        fields.append(f"flow={stats['flow_loss']:.3g}")
+    if "peak_allocated_gib" in stats:
+        fields.append(f"peak={stats['peak_allocated_gib']:.1f}GiB")
+    # Leave room for the step counter, speed and ETA on narrow terminals.
+    while fields and width and len(" ".join(fields)) + 60 > width:
+        fields.pop()
+    return " ".join(fields)
 
 
 def _memory_stats(device):
@@ -341,104 +356,112 @@ def train_model(
         model.train()
         iterator = iter(train_loader)
         sft_sum, answer_tokens, flow_sum, flow_examples = 0.0, 0, 0.0, 0
-        while True:
-            profiler = benchmark if global_step >= config.benchmark_warmup else None
-            if profiler:
-                profiler.start()
-            group = next(iterator, None) if grouped else list(islice(iterator, config.gradient_accumulation_steps))
-            if not group:
-                break
-            token_counts = [(batch["labels"][:, 1:] != -100).sum().item() for batch in group]
-            group_tokens = sum(token_counts)
-            group_size = sum(batch["input_ids"].size(0) for batch in group)
-            optimizer.zero_grad(set_to_none=True)
-            if profiler:
-                profiler.mark("data")
-            if grouped:
-                # Graph replay must recast the current FP32 adapters each step.
-                with _autocast(device, precision, cache_enabled=False if config.cuda_graphs else None):
-                    paths = flow_batch_builder.sample_group(model, group, device)
+        epoch_steps = min(updates_per_epoch, total_steps - global_step)
+        with tqdm(total=epoch_steps, desc=f"Epoch {epoch}/{config.epochs}", unit="step",
+                  dynamic_ncols=True, mininterval=0.5, miniters=1,
+                  disable=True if benchmark else None) as progress:
+            while True:
+                profiler = benchmark if global_step >= config.benchmark_warmup else None
                 if profiler:
-                    profiler.mark("sampling")
-            for i, (batch, tokens) in enumerate(zip(group, token_counts)):
-                batch_size = batch["input_ids"].size(0)
-                kwargs = {}
-                if config.share_prompt:
-                    kwargs["supervised"] = batch["labels"][:, 1:].ne(-100).nonzero().to(device, non_blocking=True)
-                batch = _to_device(batch, device)
+                    profiler.start()
+                group = next(iterator, None) if grouped else list(islice(iterator, config.gradient_accumulation_steps))
+                if not group:
+                    break
+                token_counts = [(batch["labels"][:, 1:] != -100).sum().item() for batch in group]
+                group_tokens = sum(token_counts)
+                group_size = sum(batch["input_ids"].size(0) for batch in group)
+                optimizer.zero_grad(set_to_none=True)
                 if profiler:
                     profiler.mark("data")
-                flow_batch = None
-                if model.beta > 0:
-                    if grouped:
-                        flow_batch = flow_batch_builder(model, batch, paths=paths[i])
-                    elif profiler:
-                        flow_batch = flow_batch_builder(model, batch, profiler=profiler)
-                    else:
-                        flow_batch = flow_batch_builder(model, batch)
-                    if not model.training:
-                        model.train()
+                if grouped:
+                    # Graph replay must recast the current FP32 adapters each step.
+                    with _autocast(device, precision, cache_enabled=False if config.cuda_graphs else None):
+                        paths = flow_batch_builder.sample_group(model, group, device)
                     if profiler:
-                        profiler.mark("flow_batch")
-                with _autocast(device, precision):
-                    output = model(
-                        batch["input_ids"], attention_mask=batch["attention_mask"],
-                        labels=batch["labels"], flow_batch=flow_batch, loss_only=True, **kwargs,
-                    )
-                    loss = output["sft_loss"] * (tokens / group_tokens)
+                        profiler.mark("sampling")
+                for i, (batch, tokens) in enumerate(zip(group, token_counts)):
+                    batch_size = batch["input_ids"].size(0)
+                    kwargs = {}
+                    if config.share_prompt:
+                        kwargs["supervised"] = batch["labels"][:, 1:].ne(-100).nonzero().to(device, non_blocking=True)
+                    batch = _to_device(batch, device)
+                    if profiler:
+                        profiler.mark("data")
+                    flow_batch = None
+                    if model.beta > 0:
+                        if grouped:
+                            flow_batch = flow_batch_builder(model, batch, paths=paths[i])
+                        elif profiler:
+                            flow_batch = flow_batch_builder(model, batch, profiler=profiler)
+                        else:
+                            flow_batch = flow_batch_builder(model, batch)
+                        if not model.training:
+                            model.train()
+                        if profiler:
+                            profiler.mark("flow_batch")
+                    with _autocast(device, precision):
+                        output = model(
+                            batch["input_ids"], attention_mask=batch["attention_mask"],
+                            labels=batch["labels"], flow_batch=flow_batch, loss_only=True, **kwargs,
+                        )
+                        loss = output["sft_loss"] * (tokens / group_tokens)
+                        if output["flow_loss"] is not None:
+                            loss = loss + model.beta * output["flow_loss"] * (batch_size / group_size)
+                    if profiler:
+                        profiler.mark("forward_loss")
+                    scaler.scale(loss).backward()
+                    sft_sum += output["sft_loss"].detach() * tokens
+                    answer_tokens += tokens
                     if output["flow_loss"] is not None:
-                        loss = loss + model.beta * output["flow_loss"] * (batch_size / group_size)
-                if profiler:
-                    profiler.mark("forward_loss")
-                scaler.scale(loss).backward()
-                sft_sum += output["sft_loss"].detach() * tokens
-                answer_tokens += tokens
-                if output["flow_loss"] is not None:
-                    flow_sum += output["flow_loss"].detach() * batch_size
-                    flow_examples += batch_size
-                del output, loss, batch, flow_batch
-                if profiler:
-                    profiler.mark("backward")
-            scaler.unscale_(optimizer)
-            norm = torch.nn.utils.clip_grad_norm_(parameters, config.max_grad_norm,
-                                                  error_if_nonfinite=not scaler.is_enabled())
-            log_step = (global_step < 2 or (global_step + 1) % config.log_every == 0
-                        or global_step + 1 == total_steps)
-            sample = _weight_sample(parameters) if log_step and parameters[0].dtype == torch.bfloat16 else None
-            lr = optimizer.param_groups[0]["lr"]
-            previous_scale = scaler.get_scale()
-            # Keep moments off the GPU throughout all accumulation microbatches.
-            # Only the update needs them, after backward has freed its temporaries.
-            if offload:
-                _move_adam_moments(optimizer, offload, to_cpu=False)
-            scaler.step(optimizer)
-            if offload:
-                offloaded_bytes = _move_adam_moments(optimizer, offload, to_cpu=True)
-            scaler.update()
-            if scaler.get_scale() < previous_scale:
-                print("FP16 overflow: skipped update and reduced loss scale", flush=True)
-                continue
-            scheduler.step()
-            global_step += 1
-            if profiler:
-                profiler.finish(group_size)
-            if log_step:
-                stats = {
-                    "epoch": epoch, "step": global_step, "lr": lr, "grad_norm": norm.item(),
-                    "sft_loss": sft_sum.item() / answer_tokens,
-                    "flow_loss": flow_sum.item() / flow_examples if flow_examples else None,
-                    "elapsed_seconds": round(monotonic() - started, 2), **_memory_stats(device),
-                }
-                if sample is not None:
-                    stats["sample_changed_fraction"] = (_weight_sample(parameters) != sample).float().mean().item()
+                        flow_sum += output["flow_loss"].detach() * batch_size
+                        flow_examples += batch_size
+                    del output, loss, batch, flow_batch
+                    if profiler:
+                        profiler.mark("backward")
+                scaler.unscale_(optimizer)
+                norm = torch.nn.utils.clip_grad_norm_(parameters, config.max_grad_norm,
+                                                      error_if_nonfinite=not scaler.is_enabled())
+                log_step = (global_step < 2 or (global_step + 1) % config.log_every == 0
+                            or global_step + 1 == total_steps)
+                sample = _weight_sample(parameters) if log_step and parameters[0].dtype == torch.bfloat16 else None
+                lr = optimizer.param_groups[0]["lr"]
+                previous_scale = scaler.get_scale()
+                # Keep moments off the GPU throughout all accumulation microbatches.
+                # Only the update needs them, after backward has freed its temporaries.
                 if offload:
-                    stats["adam_offloaded_gib"] = round(offloaded_bytes / 2**30, 3)
-                    stats["allocated_after_offload_gib"] = round(torch.cuda.memory_allocated(device) / 2**30, 3)
-                print(json.dumps(stats), flush=True)
-                with (output_dir / "steps.jsonl").open("a", encoding="utf-8") as log:
-                    print(json.dumps(stats), file=log)
-            if global_step >= total_steps:
-                break
+                    _move_adam_moments(optimizer, offload, to_cpu=False)
+                scaler.step(optimizer)
+                if offload:
+                    offloaded_bytes = _move_adam_moments(optimizer, offload, to_cpu=True)
+                scaler.update()
+                if scaler.get_scale() < previous_scale:
+                    tqdm.write("FP16 overflow: skipped update and reduced loss scale")
+                    continue
+                scheduler.step()
+                global_step += 1
+                if profiler:
+                    profiler.finish(group_size)
+                if log_step:
+                    stats = {
+                        "epoch": epoch, "step": global_step, "lr": lr, "grad_norm": norm.item(),
+                        "sft_loss": sft_sum.item() / answer_tokens,
+                        "flow_loss": flow_sum.item() / flow_examples if flow_examples else None,
+                        "elapsed_seconds": round(monotonic() - started, 2), **_memory_stats(device),
+                    }
+                    if sample is not None:
+                        stats["sample_changed_fraction"] = (_weight_sample(parameters) != sample).float().mean().item()
+                    if offload:
+                        stats["adam_offloaded_gib"] = round(offloaded_bytes / 2**30, 3)
+                        stats["allocated_after_offload_gib"] = round(torch.cuda.memory_allocated(device) / 2**30, 3)
+                    if not progress.disable:
+                        progress.set_postfix_str(_training_postfix(stats, progress.ncols), refresh=False)
+                    if progress.disable or not sys.stdout.isatty():
+                        print(json.dumps(stats), flush=True)
+                    with (output_dir / "steps.jsonl").open("a", encoding="utf-8") as log:
+                        print(json.dumps(stats), file=log)
+                progress.update()
+                if global_step >= total_steps:
+                    break
 
         if benchmark:
             if global_step < total_steps:
