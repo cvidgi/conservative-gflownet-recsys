@@ -7,6 +7,7 @@ import torch
 from transformers import GenerationConfig, Qwen2Config, Qwen2ForCausalLM
 
 from decoding import beam_recommend, build_trie, parse_item, score_catalog
+from decoding.catalog import CatalogConstraint
 from metrics import rank_metrics, user_bootstrap
 from models import LLMRecommender
 
@@ -37,6 +38,19 @@ def test_trie_and_parse():
     assert parse_item([2, 3, EOS, PAD], EOS, items) == 0
     assert parse_item([2, 3, 6], EOS, items) is None
     assert parse_item([7, EOS], EOS, items) is None
+
+
+def test_batched_catalog_constraint_preserves_beam_scores():
+    from transformers import PrefixConstrainedLogitsProcessor
+
+    trie = build_trie(PATHS)
+    batched = CatalogConstraint(trie, 2, EOS)
+    original = PrefixConstrainedLogitsProcessor(lambda _, ids: trie.get(tuple(ids[2:].tolist()), [EOS]), 2)
+    seqs = torch.tensor([[7, 8, 2, 3], [7, 8, 5, EOS], [7, 9, 2, 4], [7, 9, 2, 3]])
+    for width in (2, 3, 4):
+        scores = torch.randn(4, 16).log_softmax(-1)
+        ids = seqs[:, :width]
+        torch.testing.assert_close(batched(ids, scores), original(ids, scores), rtol=0, atol=0)
 
 
 def test_metrics():

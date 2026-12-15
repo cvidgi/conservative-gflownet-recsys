@@ -122,6 +122,8 @@ class RecommendationCollator:
             input_ids[row, :length] = torch.tensor(example["input_ids"], dtype=torch.long)
             attention_mask[row, :length] = 1
             labels[row, :length] = torch.tensor(example["labels"], dtype=torch.long)
+            if not example["prompt_ids"]:
+                raise ValueError("Each sequence needs at least one prompt token")
             start = prompt_length - len(example["prompt_ids"])
             prompt_input_ids[row, start:] = torch.tensor(example["prompt_ids"], dtype=torch.long)
             prompt_attention_mask[row, start:] = 1
@@ -132,3 +134,15 @@ class RecommendationCollator:
             "prompt_input_ids": prompt_input_ids,
             "prompt_attention_mask": prompt_attention_mask,
         }
+
+
+class UpdateCollator:
+    """Reduce padding within one shuffled update without moving examples between updates."""
+
+    def __init__(self, collator, batch_size):
+        self.collator = collator
+        self.batch_size = batch_size
+
+    def __call__(self, rows):
+        rows = sorted(rows, key=lambda row: len(row["input_ids"]))
+        return [self.collator(rows[i:i + self.batch_size]) for i in range(0, len(rows), self.batch_size)]

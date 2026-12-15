@@ -7,13 +7,15 @@ import torch
 from transformers import GenerationConfig
 
 from decoding import build_trie
+from losses.support import SupportBuilder
 from models import FlowBatch
+from .sampler import sample_trie_paths
 
 
 class FlowBatchBuilder:
     """Use a fixed train reward table and sample one trajectory per prompt."""
 
-    def __init__(self, tokenizer, item_tokens, train_counts, *, max_length=1024):
+    def __init__(self, tokenizer, item_tokens, train_counts, *, max_length=1024, fast_sampler=False):
         self.eos_id = tokenizer.eos_token_id
         self.pad_id = tokenizer.pad_token_id
         if self.eos_id is None:
@@ -38,6 +40,8 @@ class FlowBatchBuilder:
             raise ValueError("Flow training requires at least one catalog item with a positive train count")
         self.train_trie = build_trie(train_paths)
         self.catalog_trie = build_trie(paths.values())
+        self.support_builder = SupportBuilder(self.train_trie, self.catalog_trie)
+        self.fast_sampler = fast_sampler
         self.max_item_length = max(map(len, train_paths))
         self.max_length = max_length
 
@@ -52,6 +56,10 @@ class FlowBatchBuilder:
 
     @torch.no_grad()
     def _sample_paths(self, model, prompt_ids, prompt_mask):
+        if self.fast_sampler:
+            paths = sample_trie_paths(model, prompt_ids, prompt_mask, self.train_trie, self.eos_id)
+            if paths is not None:
+                return paths
         prompt_width = prompt_ids.shape[1]
 
         def allowed_tokens(_batch_id, token_ids):
@@ -86,62 +94,65 @@ class FlowBatchBuilder:
             paths.append(path)
         return paths
 
-    @staticmethod
-    def _support_mask(trie, paths, steps, vocab_size, device):
-        rows, positions, tokens = [], [], []
-        for row, path in enumerate(paths):
-            for step in range(len(path)):
-                allowed = trie[path[:step]]
-                rows.extend([row] * len(allowed))
-                positions.extend([step] * len(allowed))
-                tokens.extend(allowed)
-        mask = torch.zeros((len(paths), steps, vocab_size), dtype=torch.bool, device=device)
-        indices = tuple(
-            torch.tensor(values, dtype=torch.long, device=device)
-            for values in (rows, positions, tokens)
-        )
-        mask[indices] = True
-        return mask
+    def sample_group(self, model, group, device):
+        """One no-grad decode for an optimizer update. Weights stay fixed until step()."""
+        width = max(batch["prompt_input_ids"].size(1) for batch in group)
+        if width + self.max_item_length > self.max_length:
+            raise ValueError("Not enough space for a sampled title")
 
-    def __call__(self, model, batch):
+        def left_pad(key, value):
+            return torch.cat([
+                torch.nn.functional.pad(batch[key], (width - batch[key].size(1), 0), value=value)
+                for batch in group
+            ]).to(device, non_blocking=True)
+
+        paths = self._sample_paths(model, left_pad("prompt_input_ids", self.pad_id),
+                                   left_pad("prompt_attention_mask", 0))
+        offset, result = 0, []
+        for batch in group:
+            count = batch["input_ids"].size(0)
+            result.append(paths[offset:offset + count])
+            offset += count
+        return result
+
+    def __call__(self, model, batch, *, paths=None, profiler=None):
         prompt_ids = batch["prompt_input_ids"]
         prompt_mask = batch["prompt_attention_mask"]
         if prompt_ids.shape[1] + self.max_item_length > self.max_length:
             raise ValueError("Flow prompts must reserve max_item_length tokens in max_length for the sampled title")
 
-        prompts = [
-            [token for token, active in zip(row, mask) if active]
-            for row, mask in zip(prompt_ids.tolist(), prompt_mask.tolist())
-        ]
-        if any(not prompt for prompt in prompts):
-            raise ValueError("Each Flow trajectory needs at least one prompt token")
-
-        paths = self._sample_paths(model, prompt_ids, prompt_mask)
-        sequences = [prompt + list(path) for prompt, path in zip(prompts, paths)]
-        width = max(map(len, sequences))
+        if paths is None:
+            paths = self._sample_paths(model, prompt_ids, prompt_mask)
+            if profiler is not None:
+                profiler.mark("sampling")
         steps = max(map(len, paths))
         device = prompt_ids.device
-
-        input_ids = prompt_ids.new_tensor([row + [self.pad_id] * (width - len(row)) for row in sequences])
-        attention_mask = prompt_mask.new_tensor([[1] * len(row) + [0] * (width - len(row)) for row in sequences])
+        # Prompts are left padded for generation. Repack them on device to
+        # match the right-padded SFT rows without a host round trip.
+        starts = prompt_mask.sum(dim=1)
+        lengths = prompt_ids.new_tensor([len(path) for path in paths])
+        actions = prompt_ids.new_tensor([list(path) + [self.pad_id] * (steps - len(path)) for path in paths])
+        width = prompt_ids.size(1) + steps
+        positions = torch.arange(width, device=device).unsqueeze(0)
+        offsets = (positions + prompt_ids.size(1) - starts[:, None]).clamp_max(width - 1)
+        attention_mask = positions < (starts + lengths)[:, None]
+        input_ids = torch.cat((prompt_ids, actions), dim=1).gather(1, offsets)
+        input_ids.masked_fill_(~attention_mask, self.pad_id)
         flow_rows = [
             [self.log_flows[path[:step]] for step in range(len(path) + 1)] + [0.0] * (steps - len(path))
             for path in paths
         ]
         log_flows = torch.tensor(flow_rows, dtype=torch.float32, device=device)
 
-        train_mask = catalog_mask = None
+        support = None
+        active = None
+        if model.share_prompt:
+            # Already known on CPU. Avoid nonzero() and its CUDA synchronization.
+            active = prompt_ids.new_tensor([i * steps + j for i, path in enumerate(paths) for j in range(len(path))])
         if model.alpha_invalid > 0 or model.alpha_new > 0:
-            vocab_size = model.backbone.get_output_embeddings().weight.shape[0]
-            train_mask = self._support_mask(self.train_trie, paths, steps, vocab_size, device)
-            # With equal penalties, only the total probability outside train matters.
-            catalog_mask = train_mask
-            if model.alpha_invalid != model.alpha_new:
-                catalog_mask = self._support_mask(self.catalog_trie, paths, steps, vocab_size, device)
+            support = self.support_builder(paths, steps, device, same_penalty=model.alpha_invalid == model.alpha_new)
 
         return FlowBatch(
-            input_ids=input_ids, attention_mask=attention_mask,
-            response_starts=prompt_ids.new_tensor([len(prompt) for prompt in prompts]),
-            log_flows=log_flows, lengths=prompt_ids.new_tensor([len(path) for path in paths]),
-            train_mask=train_mask, catalog_mask=catalog_mask,
+            input_ids=input_ids, attention_mask=attention_mask.long(), response_starts=starts,
+            log_flows=log_flows, lengths=lengths, support=support, active_indices=active,
         )

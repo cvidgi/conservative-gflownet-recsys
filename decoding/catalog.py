@@ -17,20 +17,41 @@ def parse_item(tokens, eos_token_id, item_by_path):
     return item_by_path.get(tuple(tokens[:tokens.index(eos_token_id) + 1]))
 
 
+class CatalogConstraint:
+    """Apply the catalog trie to all beams with one prefix transfer per step."""
+
+    def __init__(self, trie, width, eos):
+        self.trie, self.width, self.eos = trie, width, eos
+
+    def __call__(self, input_ids, scores):
+        # Preserve original log probabilities. Renormalization would change
+        # the ranking between beams with different allowed continuations.
+        result = torch.full_like(scores, -torch.inf)
+        if input_ids.size(1) == self.width:
+            ids = input_ids.new_tensor(self.trie[()])
+            return result.index_copy_(1, ids, scores.index_select(1, ids))
+        rows, tokens = [], []
+        for i, prefix in enumerate(input_ids[:, self.width:].tolist()):
+            allowed = self.trie.get(tuple(prefix), [self.eos])
+            rows.extend([i] * len(allowed))
+            tokens.extend(allowed)
+        coords = input_ids.new_tensor([rows, tokens]).unbind()
+        result[coords] = scores[coords]
+        return result
+
+
 @torch.no_grad()
 def beam_recommend(
     model, prompt_ids, prompt_mask, item_by_path, *, k, num_beams, max_new_tokens,
     eos_token_id, pad_token_id, trie=None,
 ):
     width = prompt_ids.shape[1]
-    allowed = None if trie is None else (
-        lambda _, ids: trie.get(tuple(ids[width:].tolist()), [eos_token_id])
-    )
+    processors = None if trie is None else [CatalogConstraint(trie, width, eos_token_id)]
     sequences = model.generate(
         prompt_ids, prompt_mask, num_beams=num_beams, num_return_sequences=k,
         max_new_tokens=max_new_tokens, do_sample=False, length_penalty=0.0,
         eos_token_id=eos_token_id, pad_token_id=pad_token_id,
-        prefix_allowed_tokens_fn=allowed,
+        logits_processor=processors,
     )
     items = [parse_item(row, eos_token_id, item_by_path) for row in sequences[:, width:].tolist()]
     return [items[start:start + k] for start in range(0, len(items), k)]

@@ -84,7 +84,7 @@ def main():
     from datasets.language_model import RecommendationCollator, RecommendationDataset, encode_catalog
     from decoding import beam_recommend, build_trie, score_catalog
     from metrics import list_rank, rank_metrics
-    from models import LLMRecommender
+    from models.adapters import load_for_evaluation
     from training import resolve_device
 
     examples_dir = args.examples_dir or args.data_dir / "examples"
@@ -126,9 +126,9 @@ def main():
         parser.error("CUDA is unavailable. Check your PyTorch CUDA build and GPU driver.")
     if args.output_dir.exists():
         parser.error(f"{args.output_dir} already exists. Choose a new --output-dir.")
-    model = LLMRecommender.from_pretrained(
+    model = load_for_evaluation(
         args.checkpoint, local_files_only=args.local_files_only, dtype=getattr(torch, args.precision),
-    ).to(device).eval()
+    ).to(device)
     model.backbone.generation_config = GenerationConfig(eos_token_id=eos, pad_token_id=pad)
     collator = RecommendationCollator(tokenizer)
     options = {"k": k, "num_beams": args.num_beams, "max_new_tokens": max(map(len, paths)),

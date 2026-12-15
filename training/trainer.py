@@ -13,9 +13,10 @@ from typing import Optional
 import torch
 from torch.utils.data import DataLoader
 
-from datasets.language_model import RecommendationCollator
+from datasets.language_model import RecommendationCollator, UpdateCollator
 from decoding import beam_recommend, build_trie
 from metrics import list_rank, rank_metrics
+from .benchmark import StepProfiler
 
 
 @dataclass
@@ -38,6 +39,16 @@ class TrainConfig:
     num_beams: int = 10
     save_best_only: bool = False
     offload_adam_gib: float = 0.0
+    lora: bool = False
+    lora_rank: int = 8
+    lora_alpha: int = 16
+    lora_targets: tuple = ("q_proj", "v_proj")
+    lora_dropout: float = 0.0
+    share_prompt: bool = False
+    fast_sampler: bool = False
+    compile_backend: Optional[str] = None
+    benchmark_steps: Optional[int] = None
+    benchmark_warmup: int = 3
 
 
 def resolve_device(name="auto"):
@@ -84,7 +95,7 @@ def _autocast(device, precision):
 
 
 def _to_device(batch, device):
-    return {name: value.to(device) for name, value in batch.items()}
+    return {name: value.to(device, non_blocking=device.type == "cuda") for name, value in batch.items()}
 
 
 @torch.no_grad()
@@ -95,18 +106,18 @@ def evaluate_sft(model, loader, device, precision="float32"):
     loss_sum, token_count = 0.0, 0
     try:
         for batch in loader:
+            tokens = (batch["labels"][:, 1:] != -100).sum().item()
             batch = _to_device(batch, device)
             with _autocast(device, precision):
                 loss = model(batch["input_ids"], attention_mask=batch["attention_mask"],
                              labels=batch["labels"], loss_only=True)["sft_loss"]
-            tokens = (batch["labels"][:, 1:] != -100).sum().item()
-            loss_sum += loss.item() * tokens
+            loss_sum += loss.detach() * tokens
             token_count += tokens
     finally:
         model.train(previous_mode)
     if token_count == 0:
         raise ValueError("Validation contains no supervised answer tokens")
-    return loss_sum / token_count
+    return loss_sum.item() / token_count
 
 
 @torch.no_grad()
@@ -147,7 +158,7 @@ def evaluate_ndcg10(model, loader, device, tokenizer, num_beams, trie=None):
 
 def _save_checkpoint(directory, model, tokenizer, optimizer, scheduler, config, epoch, global_step, generator, scaler):
     directory.mkdir(parents=True, exist_ok=True)
-    model.backbone.save_pretrained(directory)
+    model.backbone.save_pretrained(directory, **({"save_embedding_layers": False} if config.lora else {}))
     tokenizer.save_pretrained(directory)
     metadata = {
         "model_class": type(model).__name__, "training": asdict(config),
@@ -223,8 +234,8 @@ def train_model(
     and masks belong to that builder; no logged answers are substituted for it.
 
     SFT gradients are weighted by answer-token counts across each accumulation
-    group, including a short final group. The optional Flow term averages the
-    builder's per-microbatch losses over that group's actual microbatch count.
+    group, including a short final group. The Flow term averages trajectories
+    by example, including a short final microbatch.
     Select by answer CE or by constrained validation NDCG@10. save_best_only
     skips the last checkpoint and optimizer state for disk-limited sweeps.
     """
@@ -236,8 +247,18 @@ def train_model(
         raise ValueError("Flow training requires flow_batch_builder; use SFT until it is provided")
     if config.selection_metric not in ("ce", "ndcg@10"):
         raise ValueError("selection_metric must be ce or ndcg@10")
-    if config.selection_metric == "ndcg@10" and (not validation_dataset or config.num_beams < 10):
+    if not config.benchmark_steps and config.selection_metric == "ndcg@10" and (
+            not validation_dataset or config.num_beams < 10):
         raise ValueError("NDCG@10 requires validation data and at least 10 beams")
+    updates_per_epoch = math.ceil(len(train_dataset) / (config.batch_size * config.gradient_accumulation_steps))
+    total_steps = config.epochs * updates_per_epoch
+    if config.benchmark_steps is not None:
+        if (config.benchmark_steps < 1 or config.benchmark_warmup < 0 or config.max_steps is not None
+                or config.benchmark_steps + config.benchmark_warmup > total_steps):
+            raise ValueError("Benchmark needs enough steps for warmup + measurements, without --max-steps")
+        total_steps = config.benchmark_steps + config.benchmark_warmup
+    if config.max_steps is not None:
+        total_steps = min(total_steps, config.max_steps)
     device = resolve_device(config.device)
     precision = resolve_precision(device, config.precision)
     if config.offload_adam_gib and device.type != "cuda":
@@ -250,30 +271,39 @@ def train_model(
     torch.manual_seed(config.seed)
     generator = torch.Generator().manual_seed(config.seed)
     model.to(device=device, dtype=parameter_dtype(precision))
+    if config.lora:
+        from models.adapters import apply_lora
+
+        apply_lora(model, rank=config.lora_rank, alpha=config.lora_alpha,
+                   targets=config.lora_targets, dropout=config.lora_dropout)
     if config.gradient_checkpointing:
-        model.backbone.gradient_checkpointing_enable()
+        # With a frozen embedding layer the reentrant variant loses adapter gradients.
+        model.backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    if config.share_prompt or config.compile_backend:
+        model.configure_training(share_prompt=config.share_prompt, compile_backend=config.compile_backend)
     collator = RecommendationCollator(tokenizer)
+    grouped = config.fast_sampler and model.beta > 0
+    train_collator = UpdateCollator(collator, config.batch_size) if grouped else collator
+    loader_options = dict(num_workers=config.num_workers, pin_memory=device.type == "cuda",
+                          persistent_workers=config.num_workers > 0)
     train_loader = DataLoader(
-        train_dataset, batch_size=config.batch_size, shuffle=True,
-        collate_fn=collator, num_workers=config.num_workers, generator=generator,
+        train_dataset, batch_size=config.batch_size * (config.gradient_accumulation_steps if grouped else 1),
+        shuffle=True, collate_fn=train_collator, generator=generator, **loader_options,
     )
     validation_loader = None
     if validation_dataset is not None:
         validation_loader = DataLoader(
             validation_dataset, batch_size=config.batch_size, shuffle=False,
-            collate_fn=collator, num_workers=config.num_workers,
+            collate_fn=collator, **loader_options,
         )
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
     offload = _adam_offload_parameters(parameters, config.offload_adam_gib)
     # Full BF16 keeps the parameters, gradients and both Adam moments in BF16.
     # The fused CUDA update avoids a model-sized list of temporary tensors.
-    adam_options = {"foreach": False, "fused": True} if precision == "full-bf16" else {}
+    adam_options = {"foreach": False, "fused": True} if device.type == "cuda" or precision == "full-bf16" else {}
     optimizer = torch.optim.AdamW(parameters, lr=config.learning_rate, weight_decay=config.weight_decay,
                                   **adam_options)
     scaler = torch.amp.GradScaler("cuda", enabled=precision == "float16")
-    total_steps = config.epochs * math.ceil(len(train_loader) / config.gradient_accumulation_steps)
-    if config.max_steps is not None:
-        total_steps = min(total_steps, config.max_steps)
     warmup_steps = int(total_steps * config.warmup_ratio)
 
     def lr_scale(step):
@@ -283,50 +313,84 @@ def train_model(
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_scale)
     history, global_step, best_score = [], 0, -math.inf
-    print(f"Training on {device}, precision={precision}, weights={parameters[0].dtype}, "
+    trainable = sum(p.numel() for p in parameters)
+    print(f"Trainable parameters: {trainable:,} / {sum(p.numel() for p in model.parameters()):,}, "
+          f"LoRA={config.lora}, compile={config.compile_backend}, "
+          f"fast_sampler={grouped}, share_prompt={config.share_prompt}", flush=True)
+    print(f"Training on {device}, precision={precision}, base={parameter_dtype(precision)}, "
+          f"trainable={parameters[0].dtype}, "
           f"batch={config.batch_size}, accumulation={config.gradient_accumulation_steps}, "
           f"checkpointing={config.gradient_checkpointing}, optimizer steps={total_steps}, "
           f"AdamW offload target={config.offload_adam_gib:g} GiB", flush=True)
     started = monotonic()
+    benchmark = StepProfiler(device) if config.benchmark_steps else None
     for epoch in range(1, config.epochs + 1):
         model.train()
         iterator = iter(train_loader)
-        sft_sum, answer_tokens, flow_sum, flow_batches = 0.0, 0, 0.0, 0
+        sft_sum, answer_tokens, flow_sum, flow_examples = 0.0, 0, 0.0, 0
         while True:
-            group = list(islice(iterator, config.gradient_accumulation_steps))
+            profiler = benchmark if global_step >= config.benchmark_warmup else None
+            if profiler:
+                profiler.start()
+            group = next(iterator, None) if grouped else list(islice(iterator, config.gradient_accumulation_steps))
             if not group:
                 break
-            group_tokens = sum((batch["labels"][:, 1:] != -100).sum().item() for batch in group)
+            token_counts = [(batch["labels"][:, 1:] != -100).sum().item() for batch in group]
+            group_tokens = sum(token_counts)
+            group_size = sum(batch["input_ids"].size(0) for batch in group)
             optimizer.zero_grad(set_to_none=True)
-            for batch in group:
+            if profiler:
+                profiler.mark("data")
+            if grouped:
+                with _autocast(device, precision):
+                    paths = flow_batch_builder.sample_group(model, group, device)
+                if profiler:
+                    profiler.mark("sampling")
+            for i, (batch, tokens) in enumerate(zip(group, token_counts)):
+                batch_size = batch["input_ids"].size(0)
+                kwargs = {}
+                if config.share_prompt:
+                    kwargs["supervised"] = batch["labels"][:, 1:].ne(-100).nonzero().to(device, non_blocking=True)
                 batch = _to_device(batch, device)
+                if profiler:
+                    profiler.mark("data")
                 flow_batch = None
                 if model.beta > 0:
-                    flow_batch = flow_batch_builder(model, batch)
-                    # A sampler may temporarily use eval mode.
-                    model.train()
-                tokens = (batch["labels"][:, 1:] != -100).sum().item()
+                    if grouped:
+                        flow_batch = flow_batch_builder(model, batch, paths=paths[i])
+                    elif profiler:
+                        flow_batch = flow_batch_builder(model, batch, profiler=profiler)
+                    else:
+                        flow_batch = flow_batch_builder(model, batch)
+                    if not model.training:
+                        model.train()
+                    if profiler:
+                        profiler.mark("flow_batch")
                 with _autocast(device, precision):
                     output = model(
                         batch["input_ids"], attention_mask=batch["attention_mask"],
-                        labels=batch["labels"], flow_batch=flow_batch, loss_only=True,
+                        labels=batch["labels"], flow_batch=flow_batch, loss_only=True, **kwargs,
                     )
                     loss = output["sft_loss"] * (tokens / group_tokens)
                     if output["flow_loss"] is not None:
-                        loss = loss + model.beta * output["flow_loss"] / len(group)
+                        loss = loss + model.beta * output["flow_loss"] * (batch_size / group_size)
+                if profiler:
+                    profiler.mark("forward_loss")
                 scaler.scale(loss).backward()
-                sft_sum += output["sft_loss"].detach().item() * tokens
+                sft_sum += output["sft_loss"].detach() * tokens
                 answer_tokens += tokens
                 if output["flow_loss"] is not None:
-                    flow_sum += output["flow_loss"].detach().item()
-                    flow_batches += 1
+                    flow_sum += output["flow_loss"].detach() * batch_size
+                    flow_examples += batch_size
                 del output, loss, batch, flow_batch
+                if profiler:
+                    profiler.mark("backward")
             scaler.unscale_(optimizer)
             norm = torch.nn.utils.clip_grad_norm_(parameters, config.max_grad_norm,
                                                   error_if_nonfinite=not scaler.is_enabled())
             log_step = (global_step < 2 or (global_step + 1) % config.log_every == 0
                         or global_step + 1 == total_steps)
-            sample = _weight_sample(parameters) if log_step and precision == "full-bf16" else None
+            sample = _weight_sample(parameters) if log_step and parameters[0].dtype == torch.bfloat16 else None
             lr = optimizer.param_groups[0]["lr"]
             previous_scale = scaler.get_scale()
             # Keep moments off the GPU throughout all accumulation microbatches.
@@ -342,10 +406,13 @@ def train_model(
                 continue
             scheduler.step()
             global_step += 1
+            if profiler:
+                profiler.finish(group_size)
             if log_step:
                 stats = {
                     "epoch": epoch, "step": global_step, "lr": lr, "grad_norm": norm.item(),
-                    "sft_loss": sft_sum / answer_tokens, "flow_loss": flow_sum / flow_batches if flow_batches else None,
+                    "sft_loss": sft_sum.item() / answer_tokens,
+                    "flow_loss": flow_sum.item() / flow_examples if flow_examples else None,
                     "elapsed_seconds": round(monotonic() - started, 2), **_memory_stats(device),
                 }
                 if sample is not None:
@@ -359,12 +426,26 @@ def train_model(
             if global_step >= total_steps:
                 break
 
+        if benchmark:
+            if global_step < total_steps:
+                continue
+            report = dict(benchmark.summary(), **_memory_stats(device), trainable_parameters=trainable,
+                          training=asdict(config), torch_version=torch.__version__, device=str(device))
+            report["estimated_train_hours_per_epoch"] = round(
+                len(train_dataset) / report["examples_per_second"] / 3600, 3,
+            )
+            if device.type == "cuda":
+                report["gpu"] = torch.cuda.get_device_name(device)
+            (output_dir / "profile.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            print(json.dumps(report), flush=True)
+            return []
         optimizer.zero_grad(set_to_none=True)
+        validation_started = monotonic()
         validation_loss = evaluate_sft(model, validation_loader, device, precision) if validation_loader is not None else None
         record = {
             "epoch": epoch, "global_step": global_step,
-            "train_sft_loss": sft_sum / answer_tokens,
-            "train_flow_loss": flow_sum / flow_batches if flow_batches else None,
+            "train_sft_loss": sft_sum.item() / answer_tokens,
+            "train_flow_loss": flow_sum.item() / flow_examples if flow_examples else None,
             "validation_sft_loss": validation_loss,
         }
         score = -(validation_loss if validation_loss is not None else record["train_sft_loss"])
@@ -372,6 +453,7 @@ def train_model(
             score = evaluate_ndcg10(model, validation_loader, device, tokenizer, config.num_beams,
                                     getattr(flow_batch_builder, "catalog_trie", None))
             record["validation_constrained_ndcg@10"] = score
+        record["validation_seconds"] = round(monotonic() - validation_started, 3)
         record.update(_memory_stats(device))
         history.append(record)
         print(json.dumps(record), flush=True)
@@ -384,4 +466,6 @@ def train_model(
         (output_dir / "history.json").write_text(json.dumps(history, indent=2) + "\n", encoding="utf-8")
         if global_step >= total_steps:
             break
+    if benchmark:
+        raise RuntimeError("Not enough completed updates for the benchmark. Check for skipped FP16 steps.")
     return history

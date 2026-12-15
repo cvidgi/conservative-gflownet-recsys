@@ -9,6 +9,8 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from losses import two_level_subtb_loss
+from losses.support import SparseSupport
+from .shared_prompt import shared_hidden
 
 
 @dataclass
@@ -31,6 +33,8 @@ class FlowBatch:
     lengths: Optional[Tensor] = None
     train_mask: Optional[Tensor] = None
     catalog_mask: Optional[Tensor] = None
+    support: Optional[SparseSupport] = None
+    active_indices: Optional[Tensor] = None  # flat row-major indices of real (row, step) pairs
 
 
 class LLMRecommender(nn.Module):
@@ -58,6 +62,22 @@ class LLMRecommender(nn.Module):
         self.alpha_invalid = alpha_invalid
         self.alpha_new = alpha_new
         self.length_weight = length_weight
+        self.share_prompt = False
+        self._compiled_forward = None
+
+    def configure_training(self, *, share_prompt=False, compile_backend=None):
+        """Compile only differentiable training calls. Keep generate/save eager."""
+        self.share_prompt = share_prompt
+        if share_prompt:
+            if (self.config.model_type != "qwen2" or self.config._attn_implementation != "sdpa"
+                    or getattr(self.backbone.get_decoder(), "has_sliding_layers", False)):
+                raise ValueError("--share-prompt requires Qwen2 with full SDPA attention")
+            forward = self.backbone.get_decoder().forward
+        else:
+            forward = self.backbone.forward
+        self._compiled_forward = (
+            torch.compile(forward, backend=compile_backend, dynamic=True) if compile_backend else None
+        )
 
     @classmethod
     def from_pretrained(
@@ -90,7 +110,10 @@ class LLMRecommender(nn.Module):
         # Explicit positions keep real tokens aligned when prompts are left padded.
         position_ids = attention_mask.long().cumsum(dim=-1) - 1
         position_ids = position_ids.masked_fill(attention_mask == 0, 0)
-        return self.backbone(
+        forward = self.backbone
+        if self.training and not self.share_prompt and self._compiled_forward is not None:
+            forward = self._compiled_forward
+        return forward(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -114,12 +137,41 @@ class LLMRecommender(nn.Module):
         actions = batch.input_ids[rows, positions]
         # A token at position p is predicted by the causal logit at p-1.
         action_logits = logits[rows, positions - 1 - first_logit]
+        return self._trajectory_loss(batch, action_logits, actions)
+
+    def _trajectory_loss(self, batch, action_logits, actions, *, active_indices=None):
         return two_level_subtb_loss(
             action_logits, actions, batch.log_flows,
-            train_mask=batch.train_mask, catalog_mask=batch.catalog_mask,
-            lengths=lengths, alpha_invalid=self.alpha_invalid,
+            train_mask=batch.train_mask, catalog_mask=batch.catalog_mask, support=batch.support,
+            lengths=batch.lengths, active_indices=active_indices, alpha_invalid=self.alpha_invalid,
             alpha_new=self.alpha_new, length_weight=self.length_weight,
         )
+
+    def _shared_losses(self, input_ids, labels, batch, supervised):
+        # FlowBatchBuilder and the SFT collator use the very same prompt.
+        # Gather predictor positions on CPU in the trainer to avoid a CUDA sync.
+        if supervised is None:
+            supervised = labels[:, 1:].ne(-100).nonzero()
+        starts = batch.response_starts
+        steps = batch.log_flows.shape[1] - 1
+        indices = starts[:, None] + torch.arange(steps, device=input_ids.device)
+        actions = batch.input_ids.gather(1, indices.clamp_max(batch.input_ids.size(1) - 1))
+        decoder = self._compiled_forward or self.backbone.get_decoder()
+        logged, sampled = shared_hidden(decoder, input_ids, starts, actions, supervised)
+        # Project answer predictors only, in one GEMM for both objectives.
+        sampled = sampled.flatten(0, 1)
+        if batch.active_indices is not None:
+            sampled = sampled.index_select(0, batch.active_indices)
+        logits = self.backbone.get_output_embeddings()(torch.cat((logged, sampled)))
+        targets = labels[supervised[:, 0], supervised[:, 1] + 1]
+        # A single split backward concatenates gradients without two
+        # full-vocabulary slice backward buffers.
+        ce_logits, action_logits = logits.split([len(logged), len(sampled)])
+        ce = F.cross_entropy(ce_logits.float(), targets)
+        if batch.active_indices is None:
+            action_logits = action_logits.view(*actions.shape, -1)
+        flow = self._trajectory_loss(batch, action_logits, actions, active_indices=batch.active_indices)
+        return {"loss": ce + self.beta * flow, "sft_loss": ce, "flow_loss": flow, "logits": None}
 
     def forward(
         self,
@@ -129,6 +181,7 @@ class LLMRecommender(nn.Module):
         flow_batch: Optional[FlowBatch] = None,
         *,
         loss_only: bool = False,
+        supervised: Optional[Tensor] = None,
     ):
         """Return logits, total loss, SFT loss and flow loss.
 
@@ -148,6 +201,19 @@ class LLMRecommender(nn.Module):
             attention_mask = torch.ones_like(input_ids)
 
         use_flow = self.beta > 0 and flow_batch is not None
+        if self.training and self.share_prompt and use_flow and loss_only:
+            return self._shared_losses(input_ids, labels, flow_batch, supervised)
+        if not self.training and self.share_prompt and not use_flow and loss_only:
+            # Avoid projecting a long padded suffix on validation batches
+            # with very different prompt lengths.
+            hidden = self.backbone.get_decoder()(
+                input_ids=input_ids[:, :-1], attention_mask=attention_mask[:, :-1], use_cache=False,
+                return_dict=True,
+            ).last_hidden_state
+            rows, cols = labels[:, 1:].ne(-100).nonzero(as_tuple=True)
+            logits = self.backbone.get_output_embeddings()(hidden[rows, cols])
+            loss = F.cross_entropy(logits.float(), labels[rows, cols + 1])
+            return {"loss": loss, "sft_loss": loss, "flow_loss": None, "logits": None}
         shared = use_flow and flow_batch.input_ids is input_ids and flow_batch.attention_mask is attention_mask
         flow_start = None
         if loss_only and self._supports_suffix:

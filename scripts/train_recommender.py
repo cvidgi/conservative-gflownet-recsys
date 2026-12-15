@@ -9,6 +9,11 @@ import os
 from pathlib import Path
 import sys
 
+if __package__:
+    from .training_options import add_speed_options, check_speed_options
+else:
+    from training_options import add_speed_options, check_speed_options
+
 
 os.environ.setdefault("USE_TF", "0")
 os.environ.setdefault("USE_FLAX", "0")
@@ -74,8 +79,12 @@ def main():
                         help="Sample --max-validation-examples uniformly instead of taking the first rows.")
     parser.add_argument("--save-best-only", action="store_true",
                         help="Save best weights and tokenizer only, without optimizer state.")
+    add_speed_options(parser)
     args = parser.parse_args()
+    check_speed_options(parser, args)
     use_flow = args.variant != "sft"
+    if not use_flow and (args.share_prompt or args.fast_sampler):
+        parser.error("--share-prompt and --fast-sampler require Flow training")
     if not 0 <= args.offload_adam_gib < math.inf:
         parser.error("--offload-adam-gib must be finite and nonnegative")
     if args.selection_metric == "ndcg@10" and args.num_beams < 10:
@@ -132,7 +141,8 @@ def main():
         from training.flow_batch import FlowBatchBuilder
 
         train_counts = catalog.set_index("item_id")["train_count"].to_dict()
-        flow_batch_builder = FlowBatchBuilder(tokenizer, item_tokens, train_counts, max_length=args.max_length)
+        flow_batch_builder = FlowBatchBuilder(tokenizer, item_tokens, train_counts, max_length=args.max_length,
+                                              fast_sampler=args.fast_sampler)
         answer_token_budget = max(map(len, item_tokens.values()))
     dataset_options = {
         "item_tokens": item_tokens, "max_length": args.max_length,
@@ -142,11 +152,11 @@ def main():
         examples_dir / "train.jsonl.gz", catalog, tokenizer,
         max_examples=args.max_train_examples, **dataset_options,
     )
-    validation_dataset = RecommendationDataset(
+    validation_dataset = None if args.benchmark_steps else RecommendationDataset(
         examples_dir / "validation.jsonl.gz", catalog, tokenizer,
         max_examples=args.max_validation_examples if args.validation_seed is None else None, **dataset_options,
     )
-    if (args.validation_seed is not None and args.max_validation_examples is not None
+    if (validation_dataset is not None and args.validation_seed is not None and args.max_validation_examples is not None
             and args.max_validation_examples < len(validation_dataset)):
         import numpy as np
         indices = np.random.default_rng(args.validation_seed).choice(
@@ -164,6 +174,7 @@ def main():
         loss_options.update(alpha_invalid=args.alpha_invalid, alpha_new=args.alpha_new)
     model = model_classes[args.variant].from_pretrained(
         args.model_name, local_files_only=args.local_files_only, dtype=parameter_dtype(args.precision), **loss_options,
+        **({"attn_implementation": "sdpa"} if args.share_prompt else {}),
     )
     model.config.pad_token_id = tokenizer.pad_token_id
     config = TrainConfig(
@@ -175,9 +186,14 @@ def main():
         device=args.device, precision=args.precision,
         gradient_checkpointing=args.gradient_checkpointing,
         offload_adam_gib=args.offload_adam_gib,
+        lora=args.lora, lora_rank=args.lora_rank, lora_alpha=args.lora_alpha,
+        lora_targets=tuple(args.lora_targets), lora_dropout=args.lora_dropout,
+        compile_backend=args.compile_backend if args.compile else None,
+        share_prompt=args.share_prompt, fast_sampler=args.fast_sampler,
+        benchmark_steps=args.benchmark_steps, benchmark_warmup=args.benchmark_warmup,
         selection_metric=args.selection_metric, num_beams=args.num_beams, save_best_only=args.save_best_only,
     )
-    print(f"Training examples: {len(train_dataset):,}; validation examples: {len(validation_dataset):,}", flush=True)
+    print(f"Training examples: {len(train_dataset):,}; validation examples: {len(validation_dataset or []):,}", flush=True)
     train_model(
         model, tokenizer, train_dataset, validation_dataset,
         output_dir=args.output_dir, config=config, flow_batch_builder=flow_batch_builder,

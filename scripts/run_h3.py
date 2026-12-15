@@ -2,6 +2,8 @@
 """Run exactly the requested H3 penalties, one fresh training process per alpha."""
 
 import argparse
+from copy import copy
+from datetime import datetime
 import hashlib
 import json
 import math
@@ -10,6 +12,11 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+
+if __package__:
+    from .training_options import add_speed_options, check_speed_options
+else:
+    from training_options import add_speed_options, check_speed_options
 
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -34,9 +41,16 @@ def parse_args(argv=None):
     p.add_argument("--device", default="cuda")
     p.add_argument("--precision", choices=PRECISIONS, default="bf16",
                    help="bf16 trains BF16 weights. float32 trains in FP32. amp-bf16 and float16 use FP32 weights.")
-    p.add_argument("--batch-size", type=int, default=1)
-    p.add_argument("--gradient-accumulation-steps", type=int, default=16)
-    p.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--fast", action="store_true",
+                   help="LoRA, shared prompt, fast sampler, batch 4 x 4, no checkpointing. Add --compile separately.")
+    add_speed_options(p)
+    p.add_argument("--sweep-batches", type=int, nargs="+", metavar="N",
+                   help="Benchmark microbatch sizes at a fixed effective batch. With --compile test both modes.")
+    p.set_defaults(fast_sampler=None, share_prompt=None)
+    p.add_argument("--batch-size", type=int, help="Default 1, or 4 with --fast.")
+    p.add_argument("--gradient-accumulation-steps", type=int, help="Default 16, or 4 with --fast.")
+    p.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--offload-adam-gib", type=float, default=0.0,
                    help="GiB of AdamW moments to move to CPU between CUDA updates. Try 2 on a 16 GiB GPU.")
     p.add_argument("--learning-rate", type=float, default=2e-5)
@@ -58,6 +72,16 @@ def parse_args(argv=None):
     mode.add_argument("--eval-only", action="store_true", help="Use existing best checkpoints.")
     p.add_argument("--dry-run", action="store_true", help="Print all commands without loading data or models.")
     args = p.parse_args(argv)
+    args.lora = args.lora or args.fast
+    for key, default in (("fast_sampler", args.fast), ("share_prompt", args.fast),
+                         ("batch_size", 4 if args.fast else 1),
+                         ("gradient_accumulation_steps", 4 if args.fast else 16),
+                         ("gradient_checkpointing", not args.fast)):
+        if getattr(args, key) is None:
+            setattr(args, key, default)
+    check_speed_options(p, args)
+    if args.benchmark_steps:
+        args.train_only = True
     if not 0 <= args.offload_adam_gib < math.inf:
         p.error("--offload-adam-gib must be finite and nonnegative")
     if not math.isfinite(args.alpha_invalid) or args.alpha_invalid <= 0:
@@ -74,7 +98,16 @@ def parse_args(argv=None):
                                             args.log_every, args.max_length, args.max_item_tokens, args.max_steps,
                                             args.max_train_examples, args.max_validation_examples)):
         p.error("lengths, batch, step and example counts must be positive")
+    if args.sweep_batches:
+        if not args.benchmark_steps or len(args.alphas) != 1:
+            p.error("--sweep-batches requires --benchmark-steps and one alpha")
+        effective = args.batch_size * args.gradient_accumulation_steps
+        if (len(set(args.sweep_batches)) != len(args.sweep_batches)
+                or any(n < 1 or effective % n for n in args.sweep_batches)):
+            p.error(f"Batch sizes must be distinct positive divisors of {effective}")
     args.data_dir = args.data_dir.resolve()
+    if args.output_dir is None and args.benchmark_steps:
+        args.output_dir = ROOT / "outputs/benchmarks" / args.data_dir.name / datetime.now().strftime("%Y%m%d-%H%M%S")
     if args.output_dir is None:
         args.output_dir = ROOT / "outputs/h3" / args.data_dir.parent.name / args.data_dir.name
     return args
@@ -103,7 +136,18 @@ def commands(args):
                    "--precision", precision, "--gradient-accumulation-steps", args.gradient_accumulation_steps,
                    "--learning-rate", args.learning_rate, "--epochs", args.epochs, "--seed", args.seed,
                    "--validation-seed", args.eval_seed, "--selection-metric", args.selection_metric,
-                   "--log-every", args.log_every, "--save-best-only"]
+                   "--log-every", args.log_every, "--num-workers", args.num_workers, "--save-best-only"]
+            if args.lora:
+                cmd.extend(["--lora", "--lora-rank", args.lora_rank, "--lora-alpha", args.lora_alpha,
+                            "--lora-dropout", args.lora_dropout, "--lora-targets", *args.lora_targets])
+            if args.compile:
+                cmd.extend(["--compile", "--compile-backend", args.compile_backend])
+            if args.fast_sampler:
+                cmd.append("--fast-sampler")
+            if args.share_prompt:
+                cmd.append("--share-prompt")
+            if args.benchmark_steps:
+                cmd.extend(["--benchmark-steps", args.benchmark_steps, "--benchmark-warmup", args.benchmark_warmup])
             if variant == "two-level":
                 cmd.extend(["--alpha-new", alpha])
             if args.gradient_checkpointing:
@@ -134,8 +178,7 @@ def commands(args):
                        "--candidate", candidate, "--seed", args.eval_seed, "--output", candidate / "comparison.json"]
 
 
-def main():
-    args = parse_args()
+def run(args):
     if not args.dry_run:
         # Fail before an expensive first run if a later one would overwrite data.
         catalog = args.data_dir / "catalog.csv.gz"
@@ -143,7 +186,9 @@ def main():
         if not args.train_only:
             required.add(args.data_dir / "examples" / f"{args.split}.jsonl.gz")
         if not args.eval_only:
-            required.update(args.data_dir / "examples" / f"{s}.jsonl.gz" for s in ("train", "validation"))
+            required.add(args.data_dir / "examples/train.jsonl.gz")
+            if not args.benchmark_steps:
+                required.add(args.data_dir / "examples/validation.jsonl.gz")
         for path in sorted(required):
             if not path.is_file():
                 sys.exit(f"Missing data file: {path}. Check --data-dir.")
@@ -151,7 +196,9 @@ def main():
         for alpha in args.alphas:
             out = run_dir(args, alpha)
             if args.eval_only:
-                if not (out / "best/config.json").is_file() or not (out / "data_config.json").is_file():
+                best = out / "best"
+                adapter = (best / "adapter_config.json").is_file() and (best / "adapter_model.safetensors").is_file()
+                if not ((best / "config.json").is_file() or adapter) or not (out / "data_config.json").is_file():
                     sys.exit(f"Missing checkpoint or training metadata: {out}")
                 data = json.loads((out / "data_config.json").read_text(encoding="utf-8"))
                 if data["catalog_sha256"] != fingerprint:
@@ -163,9 +210,58 @@ def main():
         argv = list(map(str, cmd))
         print(subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv), flush=True)
         if not args.dry_run:
-            result = subprocess.run(argv)
-            if result.returncode:
-                sys.exit(result.returncode)
+            subprocess.run(argv, check=True)
+
+
+def sweep(args):
+    """Run each candidate in a fresh process, so even CUDA OOM is isolated."""
+    effective = args.batch_size * args.gradient_accumulation_steps
+    results = []
+    for batch in args.sweep_batches:
+        for compile_model in ([False, True] if args.compile else [False]):
+            trial = copy(args)
+            trial.batch_size = batch
+            trial.gradient_accumulation_steps = effective // batch
+            trial.compile = compile_model
+            label = f"batch_{batch}" + ("_compiled" if compile_model else "")
+            trial.output_dir = args.output_dir / label
+            try:
+                run(trial)
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode in (-2, 130):
+                    raise
+                print(f"{label} failed (exit {exc.returncode}), skipping", file=sys.stderr)
+                continue
+            if not args.dry_run:
+                path = run_dir(trial, args.alphas[0]) / "profile.json"
+                report = json.loads(path.read_text(encoding="utf-8"))
+                results.append(dict(batch_size=batch, accumulation=effective // batch, compile=compile_model,
+                                    examples_per_second=report["examples_per_second"],
+                                    mean_step_seconds=report["mean_step_seconds"],
+                                    peak_allocated_gib=report.get("peak_allocated_gib"),
+                                    stage_percent=report["stage_percent"]))
+    if args.dry_run:
+        return
+    if not results:
+        sys.exit("No benchmark completed successfully")
+    results.sort(key=lambda result: result["mean_step_seconds"])
+    (args.output_dir / "benchmark.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    for trial in results:
+        print(json.dumps(trial))
+    best = results[0]
+    print(f"Fastest successful trial: --batch-size {best['batch_size']} "
+          f"--gradient-accumulation-steps {best['accumulation']}" + (" --compile" if best["compile"] else ""))
+
+
+def main():
+    args = parse_args()
+    try:
+        if args.sweep_batches:
+            sweep(args)
+        else:
+            run(args)
+    except subprocess.CalledProcessError as exc:
+        sys.exit(exc.returncode)
 
 
 if __name__ == "__main__":
