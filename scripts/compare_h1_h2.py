@@ -14,44 +14,73 @@ def main():
         description="Paired user bootstrap of CSubTB - SubTB gaps from two evaluate_h1_h2.py runs.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--subtb", type=Path, required=True)
-    parser.add_argument("--csubtb", type=Path, required=True)
+    parser.add_argument("--subtb", type=Path, nargs="+", required=True)
+    parser.add_argument("--csubtb", type=Path, nargs="+", required=True)
+    parser.add_argument("--training-seeds", type=int, nargs="+", help="Paired seed order for both directory lists.")
     parser.add_argument("--samples", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if len(args.subtb) != len(args.csubtb) or (args.training_seeds is not None and
+            len(set(args.training_seeds)) != len(args.training_seeds)):
+        parser.error("Provide one pair of runs per distinct training seed")
+    if len(args.subtb) > 1 or args.training_seeds is not None:
+        if len(args.training_seeds or []) != len(args.subtb):
+            parser.error("Specify --training-seeds in the same order as both lists of runs")
 
     sys.path.insert(0, str(PROJECT_ROOT))
+    report = compare(args.subtb, args.csubtb, args.training_seeds, samples=args.samples, seed=args.seed)
+    text = json.dumps(report, ensure_ascii=False, indent=2, default=float, allow_nan=False)
+    if args.output is not None:
+        args.output.write_text(text + "\n", encoding="utf-8")
+    print(text, flush=True)
+
+
+def compare(subtb, csubtb, training_seeds, *, samples=1000, seed=0):
     import pandas as pd
 
     from metrics import user_bootstrap
 
-    subtb = pd.read_csv(args.subtb / "examples.csv")
-    csubtb = pd.read_csv(args.csubtb / "examples.csv")
-    merged = subtb.merge(csubtb, on="example_index", suffixes=("_subtb", "_csubtb"), validate="one_to_one")
-    if (len(merged) != len(subtb) or len(merged) != len(csubtb)
-            or not merged["user_id_subtb"].eq(merged["user_id_csubtb"]).all()
-            or not merged["target_item_id_subtb"].eq(merged["target_item_id_csubtb"]).all()):
-        raise ValueError("Both runs must evaluate the same examples: use equal --split, --max-examples and --seed")
-    users = merged["user_id_subtb"]
+    frames, cells, invalid = {}, {}, {}
+    reference = fingerprint = None
+    for variant, directories in (("subtb", subtb), ("csubtb", csubtb)):
+        rows, rates = [], []
+        for directory in directories:
+            summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+            key = (summary.get("catalog_sha256"), summary.get("prompts_sha256"))
+            frame = pd.read_csv(directory / "examples.csv").set_index("example_index", verify_integrity=True).sort_index()
+            ids = frame[["user_id", "target_item_id"]]
+            metrics = frame.filter(like="@")
+            if reference is None:
+                reference, fingerprint, missing = ids, key, metrics.isna()
+            elif key != fingerprint or not ids.equals(reference) or not metrics.isna().equals(missing):
+                raise ValueError("Runs must use identical catalogs, prompts, examples and catalog-ranked users")
+            rows.append(metrics)
+            rates.append(summary["invalid_rate"])
+        frames[variant] = rows
+        means = pd.DataFrame([row.mean() for row in rows])
+        cells[variant] = {
+            name: {"mean": float(values.mean()), "std": float(values.std()) if len(rows) > 1 else None}
+            for name, values in means.items() if values.notna().any()
+        }
+        invalid[variant] = pd.DataFrame(rates).mean().to_dict()
+    users = reference["user_id"]
+    gaps = [c - s for s, c in zip(frames["subtb"], frames["csubtb"])]
+    averaged = sum(gaps) / len(gaps)
 
     def interval(values, keep):
-        mean, low, high = user_bootstrap(values[keep], users[keep], samples=args.samples, seed=args.seed)
+        mean, low, high = user_bootstrap(values[keep], users[keep], samples=samples, seed=seed)
         return {"mean": mean, "low": low, "high": high}
 
     everyone = users.notna()
     report = {
-        "examples": len(merged), "users": int(users.nunique()),
-        "invalid_rate": {
-            name: json.loads((directory / "summary.json").read_text(encoding="utf-8"))["invalid_rate"]
-            for name, directory in (("subtb", args.subtb), ("csubtb", args.csubtb))
-        },
+        "examples": len(users), "users": int(users.nunique()), "training_seeds": training_seeds,
+        "invalid_rate": invalid, "scores": cells,
         "metrics": {},
     }
-    names = sorted({column[len("free_"):] for column in subtb if column.startswith("free_") and "@" in column})
+    names = sorted(column[len("free_"):] for column in averaged if column.startswith("free_"))
     for name in names:
-        delta = {mode: merged[f"{mode}_{name}_csubtb"] - merged[f"{mode}_{name}_subtb"]
-                 for mode in MODES if f"{mode}_{name}_subtb" in merged}
+        delta = {mode: averaged[f"{mode}_{name}"] for mode in MODES if f"{mode}_{name}" in averaged}
         result = {
             "delta_free": interval(delta["free"], everyone),
             "delta_constrained": interval(delta["constrained"], everyone),
@@ -63,12 +92,14 @@ def main():
         )
         if "catalog" in delta and delta["catalog"].notna().any():
             result["delta_catalog"] = interval(delta["catalog"], delta["catalog"].notna())
+        per_seed = [float(gap[f"constrained_{name}"].mean()) for gap in gaps]
+        result["delta_constrained_by_seed"] = per_seed
+        if name.startswith("ndcg@"):
+            result["h1_supported"] = result["D"]["low"] > 0
+        result["h2_supported"] = (result["delta_constrained"]["low"] > 0 and min(per_seed) > 0
+                                  if len(per_seed) >= 3 else None)
         report["metrics"][name] = result
-
-    text = json.dumps(report, ensure_ascii=False, indent=2, default=float)
-    if args.output is not None:
-        args.output.write_text(text + "\n", encoding="utf-8")
-    print(text, flush=True)
+    return report
 
 
 if __name__ == "__main__":

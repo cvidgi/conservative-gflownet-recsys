@@ -47,7 +47,7 @@ def summarize(frame, catalog, recommended):
 def main():
     parser = argparse.ArgumentParser(
         description="H1-H3 for one checkpoint: free and catalog-constrained beam search "
-                    "plus full-catalog ranking on a user subsample.",
+                    "plus exact full-catalog metrics for selected users.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--checkpoint", default="Qwen/Qwen2.5-1.5B-Instruct")
@@ -58,7 +58,8 @@ def main():
     parser.add_argument("--tensorboard-dir", type=Path,
                         help="Write final metrics for the selected checkpoint to this TensorBoard run.")
     parser.add_argument("--max-examples", type=int, help="Seeded random subsample of the split.")
-    parser.add_argument("--catalog-users", type=int, default=100, help="Users ranked against the whole catalog.")
+    parser.add_argument("--catalog-users", type=int, default=100,
+                        help="Users ranked against the whole catalog (-1 for all, 0 to skip).")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--ks", type=int, nargs="+", default=[5, 10])
     parser.add_argument("--num-beams", type=int, default=10)
@@ -79,6 +80,8 @@ def main():
         parser.error("--ks, --batch-size and --max-examples must be positive")
     if args.num_beams < k:
         parser.error("--num-beams must be at least max(--ks)")
+    if args.catalog_users < -1 or args.catalog_chunk_size < 1:
+        parser.error("Use --catalog-users >= -1 and a positive --catalog-chunk-size")
 
     sys.path.insert(0, str(PROJECT_ROOT))
     import numpy as np
@@ -88,7 +91,8 @@ def main():
     from transformers import AutoTokenizer, GenerationConfig
 
     from datasets.language_model import RecommendationCollator, RecommendationDataset, encode_catalog
-    from decoding import beam_recommend, build_trie, score_catalog
+    from decoding import beam_recommend, build_trie
+    from decoding.catalog import catalog_rank_at_k
     from metrics import list_rank, rank_metrics
     from models.adapters import load_for_evaluation
     from training import resolve_device
@@ -104,11 +108,11 @@ def main():
         tokenizer.pad_token = tokenizer.eos_token
     eos, pad = tokenizer.eos_token_id, tokenizer.pad_token_id
     item_tokens = encode_catalog(catalog, tokenizer, max_item_tokens=args.max_item_tokens)
-    item_ids = list(item_tokens)
-    paths = [item_tokens[item] for item in item_ids]
-    item_index = {item: index for index, item in enumerate(item_ids)}
+    paths = list(item_tokens.values())
     item_by_path = {path: item for item, path in item_tokens.items()}
     trie = build_trie(paths)
+    if args.catalog_users:
+        paths.sort(key=len)
     groups = catalog.set_index("item_id")["item_group"].to_dict()
     sources = catalog.set_index("item_id")["cold_source"].to_dict()
 
@@ -125,7 +129,8 @@ def main():
         indices = sorted(rng.choice(len(dataset), args.max_examples, replace=False).tolist())
         dataset.examples = [dataset.examples[index] for index in indices]
     users = sorted({example["user_id"] for example in dataset.examples})
-    catalog_users = set(rng.choice(users, min(args.catalog_users, len(users)), replace=False).tolist())
+    catalog_users = (set(users) if args.catalog_users == -1 else
+                     set(rng.choice(users, min(args.catalog_users, len(users)), replace=False).tolist()))
 
     device = resolve_device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -171,9 +176,9 @@ def main():
                 for cutoff in args.ks:
                     recommended[mode][cutoff].update(item for item in items[:cutoff] if item is not None)
             if example["user_id"] in catalog_users:
-                scores = score_catalog(model.backbone, encoded[row]["prompt_ids"], paths,
-                                       chunk_size=args.catalog_chunk_size)
-                rank = int((scores > scores[item_index[target]]).sum()) + 1
+                probes = [item_tokens[item] for mode in modes for item in lists[mode][row] if item is not None]
+                rank = catalog_rank_at_k(model.backbone, encoded[row]["prompt_ids"], paths,
+                                         item_tokens[target], probes, k=k, chunk_size=args.catalog_chunk_size)
                 record.update({f"catalog_{name}": value for name, value in rank_metrics(rank, args.ks).items()})
             records.append(record)
         if batches.disable or not sys.stdout.isatty():

@@ -59,21 +59,47 @@ def beam_recommend(
 
 @torch.no_grad()
 def score_catalog(backbone, prompt_ids, paths, *, chunk_size=32):
+    return torch.cat(list(_score_chunks(backbone, prompt_ids, paths, chunk_size)))
+
+
+def _score_chunks(backbone, prompt_ids, paths, chunk_size, *, above=None):
     device = next(backbone.parameters()).device
-    prompt = torch.tensor([list(prompt_ids)], device=device).expand(chunk_size, -1)
-    cache = backbone.get_decoder()(input_ids=prompt[:, :-1], use_cache=True).past_key_values
-    scores = []
+    prompt = torch.tensor([list(prompt_ids)], device=device)
+    prefill = backbone(input_ids=prompt, use_cache=True, logits_to_keep=1)
+    first = prefill.logits[0, -1].float().log_softmax(-1)
+    if above is not None:
+        possible = (first > above).tolist()
+        paths = [path for path in paths if possible[path[0]]]
+        if not paths:
+            return
+    cache = prefill.past_key_values
+    cache.batch_repeat_interleave(chunk_size)
     for start in range(0, len(paths), chunk_size):
         chunk = paths[start:start + chunk_size]
-        lengths = torch.tensor([len(path) for path in chunk], device=device)
-        width = int(lengths.max())
+        width = max(map(len, chunk))
         rows = [list(path) + [path[-1]] * (width - len(path)) for path in chunk]
         rows += [rows[-1]] * (chunk_size - len(rows))
         targets = torch.tensor(rows, device=device)
-        inputs = torch.cat((prompt[:, -1:], targets[:, :-1]), dim=1)
-        logits = backbone(input_ids=inputs, past_key_values=cache, use_cache=True).logits.float()
-        cache.crop(len(prompt_ids) - 1)
-        log_probs = logits.gather(-1, targets.unsqueeze(-1)).squeeze(-1) - logits.logsumexp(-1)
-        active = torch.arange(width, device=device) < lengths.unsqueeze(1)
-        scores.append(torch.where(active, log_probs[:len(chunk)], 0.0).sum(dim=1))
-    return torch.cat(scores)
+        logits = backbone(input_ids=targets[:, :-1], past_key_values=cache, use_cache=True).logits
+        cache.crop(len(prompt_ids))
+        log_probs = logits.log_softmax(-1, dtype=torch.float32).gather(-1, targets[:, 1:, None]).squeeze(-1)
+        del logits
+        lengths = torch.tensor([len(path) for path in chunk], device=device)
+        active = torch.arange(1, width, device=device) < lengths.unsqueeze(1)
+        yield first[targets[:len(chunk), 0]] + torch.where(active, log_probs[:len(chunk)], 0.0).sum(dim=1)
+
+
+@torch.no_grad()
+def catalog_rank_at_k(backbone, prompt_ids, paths, target, candidates, *, k, chunk_size):
+    probes = list(dict.fromkeys([target, *candidates]))
+    scores = score_catalog(backbone, prompt_ids, probes, chunk_size=min(chunk_size, len(probes)))
+    better = int((scores[1:] > scores[0]).sum())
+    if better >= k:
+        return None
+    checked = set(probes)
+    remaining = [path for path in paths if path not in checked]
+    for chunk in _score_chunks(backbone, prompt_ids, remaining, chunk_size, above=scores[0]):
+        better += int((chunk > scores[0]).sum())
+        if better >= k:
+            return None
+    return better + 1
