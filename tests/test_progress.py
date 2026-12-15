@@ -23,6 +23,7 @@ class Tokenizer:
 class Rows(list):
     item_tokens = {i: (i, 1) for i in range(3, 13)}
     examples = [{"target_item_id": i} for i in range(3, 6)]
+    item_groups = {3: "warm", 4: "cold_validation", 5: "warm"}
 
 
 def run_training(tmp_path, monkeypatch, *, tty, **options):
@@ -51,7 +52,33 @@ def test_terminal_progress_counts_updates_and_caps_last_epoch(tmp_path, monkeypa
     assert [json.loads(line)["step"] for line in logs] == [1, 2, 3]
 
 
-@pytest.mark.parametrize("tty,options", [(False, {}), (True, {"benchmark_steps": 1, "benchmark_warmup": 1})])
+@pytest.mark.parametrize("tty,options", [
+    (False, {"tensorboard": False}),
+    (True, {"benchmark_steps": 1, "benchmark_warmup": 1, "tensorboard": True}),
+])
 def test_no_bars_in_redirected_output_or_benchmarks(tmp_path, monkeypatch, tty, options):
     output = run_training(tmp_path, monkeypatch, tty=tty, **options)
     assert "\r" not in output and "Epoch 1/" not in output and "Validation CE" not in output
+    assert not (tmp_path / "run/tensorboard").exists()
+
+
+def test_tensorboard_scalars_match_training_logs(tmp_path, monkeypatch):
+    # Exercise the supported PyTorch-only environment even on machines with TensorFlow installed.
+    monkeypatch.setitem(sys.modules, "tensorflow", None)
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+    run_training(tmp_path, monkeypatch, tty=False, max_steps=3, selection_metric="ndcg@10", tensorboard=True)
+    run = tmp_path / "run"
+    logs = [json.loads(line) for line in (run / "steps.jsonl").read_text().splitlines()]
+    history = json.loads((run / "history.json").read_text())
+    events = EventAccumulator(str(run / "tensorboard")).Reload()
+    for key in ("sft_loss", "interval_sft_loss", "grad_norm", "lr"):
+        points = events.Scalars(f"train/{key}")
+        assert [p.step for p in points] == [1, 2, 3]
+        assert [p.value for p in points] == pytest.approx([row[key] for row in logs])
+    assert "train/flow_loss" not in events.Tags()["scalars"]
+    assert all(p.value > 0 for p in events.Scalars("performance/examples_per_second"))
+    for key in ("sft_loss", "constrained_ndcg@10", "cold_constrained_ndcg@10", "warm_constrained_hr@10"):
+        points = events.Scalars(f"validation/{key}")
+        assert [p.step for p in points] == [2, 3]
+        assert [p.value for p in points] == pytest.approx([row[f"validation_{key}"] for row in history])

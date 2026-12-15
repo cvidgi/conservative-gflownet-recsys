@@ -64,12 +64,13 @@ class RecommendationDataset(Dataset):
     """
 
     def __init__(
-        self, examples_path, catalog, tokenizer, *, item_tokens=None,
+        self, examples_path, catalog, tokenizer, *, item_tokens=None, item_groups=None,
         max_length=1024, max_item_tokens=128, max_examples=None, answer_token_budget=None,
     ):
         self.examples = list(islice(iter_jsonl(examples_path), max_examples))
         self.titles = catalog.set_index("item_id")["title"].to_dict()
         self.tokenizer = tokenizer
+        self.item_groups = item_groups
         self.item_tokens = (
             encode_catalog(catalog, tokenizer, max_item_tokens=max_item_tokens)
             if item_tokens is None else item_tokens

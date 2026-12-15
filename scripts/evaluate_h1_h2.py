@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import hashlib
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -54,6 +55,8 @@ def main():
     parser.add_argument("--examples-dir", type=Path, help="Defaults to <data-dir>/examples.")
     parser.add_argument("--split", choices=("validation", "test"), default="validation")
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--tensorboard-dir", type=Path,
+                        help="Write final metrics for the selected checkpoint to this TensorBoard run.")
     parser.add_argument("--max-examples", type=int, help="Seeded random subsample of the split.")
     parser.add_argument("--catalog-users", type=int, default=100, help="Users ranked against the whole catalog.")
     parser.add_argument("--seed", type=int, default=0)
@@ -69,6 +72,8 @@ def main():
     parser.add_argument("--precision", choices=("float32", "bfloat16"), default="float32")
     parser.add_argument("--local-files-only", action="store_true")
     args = parser.parse_args()
+    if args.tensorboard_dir is not None and find_spec("tensorboard") is None:
+        parser.error("TensorBoard logging requires python -m pip install -r requirements.txt")
     k = max(args.ks)
     if min(args.ks) < 1 or args.batch_size < 1 or (args.max_examples is not None and args.max_examples < 1):
         parser.error("--ks, --batch-size and --max-examples must be positive")
@@ -183,6 +188,11 @@ def main():
     summary["arguments"] = {name: str(value) for name, value in vars(args).items()}
     text = json.dumps(summary, ensure_ascii=False, indent=2, default=float, allow_nan=False)
     (args.output_dir / "summary.json").write_text(text + "\n", encoding="utf-8")
+    if args.tensorboard_dir is not None:
+        from training.events import checkpoint_step, log_evaluation, open_writer
+
+        with open_writer(args.tensorboard_dir) as writer:
+            log_evaluation(writer, summary, args.split, checkpoint_step(args.checkpoint))
     print(text, flush=True)
 
 

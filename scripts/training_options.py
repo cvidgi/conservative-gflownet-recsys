@@ -4,6 +4,8 @@ import argparse
 
 
 def add_speed_options(parser):
+    parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True,
+                        help="Write TensorBoard events under each run's tensorboard/ directory, except in benchmarks.")
     parser.add_argument("--lora", action="store_true", help="Train only PEFT adapters.")
     parser.add_argument("--lora-rank", type=int, default=8)
     parser.add_argument("--lora-alpha", type=int, default=16, help="Adapter scaling, independent of H3 penalties.")
@@ -45,6 +47,7 @@ def check_speed_options(parser, args):
     if args.num_workers < 0:
         parser.error("--num-workers must be nonnegative")
     if args.benchmark_steps is not None:
+        args.tensorboard = False
         if args.benchmark_steps < 1 or args.benchmark_warmup < 0:
             parser.error("Use positive --benchmark-steps and nonnegative --benchmark-warmup")
         if args.max_steps is not None or getattr(args, "eval_only", False):

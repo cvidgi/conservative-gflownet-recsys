@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+from importlib.util import find_spec
 import json
 import math
 import os
@@ -82,6 +83,8 @@ def main():
     add_speed_options(parser)
     args = parser.parse_args()
     check_speed_options(parser, args)
+    if args.tensorboard and find_spec("tensorboard") is None:
+        parser.error("Install TensorBoard with python -m pip install -r requirements.txt or use --no-tensorboard.")
     use_flow = args.variant != "sft"
     if not use_flow and (args.share_prompt or args.fast_sampler):
         parser.error("--share-prompt and --fast-sampler require Flow training")
@@ -157,6 +160,7 @@ def main():
     )
     validation_dataset = None if args.benchmark_steps else RecommendationDataset(
         examples_dir / "validation.jsonl.gz", catalog, tokenizer,
+        item_groups=catalog.set_index("item_id")["item_group"].to_dict() if "item_group" in catalog else None,
         max_examples=args.max_validation_examples if args.validation_seed is None else None, **dataset_options,
     )
     if (validation_dataset is not None and args.validation_seed is not None and args.max_validation_examples is not None
@@ -186,6 +190,7 @@ def main():
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         max_grad_norm=args.max_grad_norm, warmup_ratio=args.warmup_ratio, seed=args.seed,
         num_workers=args.num_workers, log_every=args.log_every, max_steps=args.max_steps,
+        tensorboard=args.tensorboard,
         device=args.device, precision=args.precision,
         gradient_checkpointing=args.gradient_checkpointing,
         offload_adam_gib=args.offload_adam_gib,

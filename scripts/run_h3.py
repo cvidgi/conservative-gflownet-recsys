@@ -158,6 +158,7 @@ def commands(args):
                    "--learning-rate", args.learning_rate, "--epochs", args.epochs, "--seed", args.seed,
                    "--validation-seed", args.eval_seed, "--selection-metric", args.selection_metric,
                    "--log-every", args.log_every, "--num-workers", args.num_workers, "--save-best-only"]
+            cmd.append("--tensorboard" if args.tensorboard else "--no-tensorboard")
             if args.lora:
                 cmd.extend(["--lora", "--lora-rank", args.lora_rank, "--lora-alpha", args.lora_alpha,
                             "--lora-dropout", args.lora_dropout, "--lora-targets", *args.lora_targets])
@@ -195,6 +196,8 @@ def commands(args):
                    "--checkpoint", out / "best", "--local-files-only", "--output-dir", out / args.split,
                    "--split", args.split, "--seed", args.eval_seed, "--catalog-users", 0,
                    "--reserve-item-tokens", "--precision", "bfloat16" if precision == "full-bf16" else "float32"]
+            if args.tensorboard:
+                cmd.extend(["--tensorboard-dir", out / "tensorboard"])
             if args.split == "validation" and args.max_validation_examples is not None:
                 cmd.extend(["--max-examples", args.max_validation_examples])
             yield cmd
