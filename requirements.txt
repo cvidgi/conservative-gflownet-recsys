@@ -5,3 +5,4 @@ tqdm>=4.66
 tensorboard>=2.16
 pandas
 numpy
+matplotlib>=3.6
