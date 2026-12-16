@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -15,6 +16,75 @@ from training.trainer import TrainConfig, _adam_offload_parameters, _move_adam_m
 
 def option(cmd, key):
     return cmd[cmd.index(key) + 1]
+
+
+def test_flower_preserves_h3_training_options_and_keeps_zero_separate(tmp_path):
+    flags = ["--output-dir", str(tmp_path), "--train-only", "--model-name", "Qwen/Qwen2.5-0.5B-Instruct",
+             "--beta", "0.01", "--fast", "--compile", "--max-length", "352", "--batch-size", "16",
+             "--gradient-accumulation-steps", "2", "--bucket-window", "256", "--epochs", "3"]
+    flower, = commands(parse_args([*flags, "--flower"]))
+    zero, cflower = commands(parse_args([*flags, "--alphas", "0", "1"]))
+    assert option(flower, "--variant") == "flower"
+    assert option(flower, "--output-dir") == tmp_path / "seed_42/flower"
+    assert "--alpha-new" not in flower and "--alpha-invalid" not in flower
+    assert option(zero, "--output-dir") == tmp_path / "seed_42/invalid_1/new_0"
+    assert option(zero, "--variant") == "two-level"
+    assert option(zero, "--alpha-invalid") == 1 and option(zero, "--alpha-new") == 0
+    assert option(cflower, "--variant") == "cflower"
+
+    def recipe(command):
+        args = list(command)
+        for flag in ("--variant", "--output-dir", "--alpha-invalid", "--alpha-new"):
+            if flag in args:
+                pos = args.index(flag)
+                del args[pos:pos + 2]
+        return args
+
+    assert recipe(flower) == recipe(cflower) == recipe(zero)
+
+
+@pytest.mark.parametrize("variant", [["--flower"], ["--alphas", "1"]])
+@pytest.mark.parametrize("users", [-1, 0, 100])
+def test_final_catalog_ranking_is_evaluation_only(variant, users):
+    args = parse_args([*variant, "--catalog-users", str(users), "--split", "test"])
+    train, evaluate = commands(args)
+    assert "--catalog-users" not in train
+    assert option(evaluate, "--catalog-users") == users
+    assert option(evaluate, "--checkpoint") == option(train, "--output-dir") / "best"
+    assert option(evaluate, "--output-dir") == option(train, "--output-dir") / "test"
+
+
+@pytest.mark.parametrize("flags", [[], ["--flower", "--alphas", "0"], ["--flower", "--alpha-new", "0"],
+                                   ["--alphas", "0", "--alpha-invalid", "0"], ["--flower", "--catalog-users", "-2"]])
+def test_reject_invalid_variants_or_catalog_users(flags):
+    with pytest.raises(SystemExit):
+        parse_args(flags)
+
+
+def test_flower_eval_only_checks_existing_checkpoint(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    (data / "examples").mkdir(parents=True)
+    (data / "examples/test.jsonl.gz").touch()
+    (data / "catalog.csv.gz").write_bytes(b"catalog")
+    out = tmp_path / "seed_43/flower"
+    (out / "best").mkdir(parents=True)
+    (out / "best/config.json").touch()
+    metadata = {"catalog_sha256": hashlib.sha256(b"catalog").hexdigest(), "variant": "flower"}
+    (out / "data_config.json").write_text(json.dumps(metadata))
+    monkeypatch.setattr(sys, "argv", ["run_h3.py", "--flower", "--eval-only", "--split", "test", "--seed", "43",
+                                    "--output-dir", str(tmp_path), "--data-dir", str(data), "--catalog-users", "-1"])
+    calls = []
+    monkeypatch.setattr("scripts.run_h3.subprocess.run", lambda argv, check: calls.append(argv))
+    main()
+    evaluation, = calls
+    assert Path(evaluation[1]).name == "evaluate_h1_h2.py"
+    assert option(evaluation, "--checkpoint") == str(out / "best")
+    assert option(evaluation, "--catalog-users") == "-1"
+    metadata["variant"] = "two-level"
+    (out / "data_config.json").write_text(json.dumps(metadata))
+    with pytest.raises(SystemExit, match="Expected a Flower checkpoint"):
+        main()
+    assert len(calls) == 1
 
 
 def test_h3_runs_only_requested_alphas_in_order(tmp_path):

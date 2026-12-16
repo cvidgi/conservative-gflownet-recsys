@@ -107,7 +107,7 @@ def run(args):
         report = args.output_dir / "comparison.json"
         launch(len(labels), ["compare_h1_h2.py", "--subtb", *(d / "flower/test" for d in dirs),
                              "--csubtb", *(d / "cflower/test" for d in dirs), "--training-seeds", *paired,
-                             "--output", report])
+                             "--output", report, "--report", report.with_suffix(".md")])
         if not args.dry_run:
             print(f"Results: {report}", flush=True)
 

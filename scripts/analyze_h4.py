@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from analysis.h4_features import catalog_features
 from analysis.h4_stats import FEATURES, analyze_groups
+from scripts.check_penalties import check_model
 
 
 def parse_args(argv=None):
@@ -56,6 +57,8 @@ def load_pair(flower, cflower, k):
         raise ValueError("Provide two different test directories for Flower and CFlower")
     first, a, catalog = _load(flower)
     second, b, other = _load(cflower)
+    check_model(flower, first, "Flower")
+    check_model(cflower, second, "CFlower")
     for field in ("catalog_sha256", "prompts_sha256"):
         if first[field] != second[field]:
             raise ValueError(f"Different {field} in the two evaluations")

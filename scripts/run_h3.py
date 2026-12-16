@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run exactly the requested H3 penalties, one fresh training process per alpha."""
+"""Run the requested H3 penalties or the unpenalized Flower baseline with the same training recipe."""
 
 import argparse
 from copy import copy
@@ -30,9 +30,13 @@ PRECISIONS = {
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    p.add_argument("--alphas", "--alpha-new", type=float, nargs="+", required=True, metavar="A",
-                   help="Values of alpha_new. Include alpha_invalid for the CFlower baseline.")
-    p.add_argument("--alpha-invalid", type=float, default=1.0)
+    variants = p.add_mutually_exclusive_group(required=True)
+    variants.add_argument("--alphas", "--alpha-new", type=float, nargs="+", default=[], metavar="A",
+                          help="Values of alpha_new. Zero retains the invalid penalty. "
+                               "Include alpha_invalid for the CFlower baseline.")
+    variants.add_argument("--flower", action="store_true",
+                          help="Run Flower with both penalties zero under seed_<seed>/flower.")
+    p.add_argument("--alpha-invalid", type=float, default=1.0, help="Invalid penalty for --alphas only.")
     p.add_argument("--beta", type=float, default=1.0)
     p.add_argument("--data-dir", type=Path, default=ROOT / "data/processed/amazon2018/Video_Games")
     p.add_argument("--output-dir", type=Path, help="Experiment root. Defaults to outputs/h3/<dataset>/<category>.")
@@ -73,6 +77,8 @@ def parse_args(argv=None):
                    help="Defaults to NDCG@10, or CE for one epoch followed by final validation.")
     p.add_argument("--split", choices=("validation", "test"), default="validation",
                    help="Evaluation only. Checkpoint selection always uses validation.")
+    p.add_argument("--catalog-users", type=int, default=0,
+                   help="Users for exact catalog ranking in final evaluation (-1 for all, 0 to skip).")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--train-only", action="store_true", help="Skip final evaluation and comparison.")
     mode.add_argument("--eval-only", action="store_true", help="Use existing best checkpoints.")
@@ -96,7 +102,9 @@ def parse_args(argv=None):
     check_speed_options(p, args)
     if not 0 <= args.offload_adam_gib < math.inf:
         p.error("--offload-adam-gib must be finite and nonnegative")
-    if not math.isfinite(args.alpha_invalid) or args.alpha_invalid <= 0:
+    if args.flower:
+        args.alpha_invalid = 0.0
+    elif not math.isfinite(args.alpha_invalid) or args.alpha_invalid <= 0:
         p.error("--alpha-invalid must be finite and positive")
     if any(not 0 <= a <= args.alpha_invalid for a in args.alphas):
         p.error("each alpha must satisfy 0 <= alpha_new <= alpha_invalid")
@@ -106,13 +114,15 @@ def parse_args(argv=None):
         p.error("--beta and --learning-rate must be finite and positive")
     if args.num_beams < 10 or min(args.seed, args.eval_seed) < 0:
         p.error("use at least 10 beams and nonnegative seeds")
+    if args.catalog_users < -1:
+        p.error("--catalog-users must be -1 or nonnegative")
     if any(n is not None and n < 1 for n in (args.epochs, args.batch_size, args.gradient_accumulation_steps,
                                             args.log_every, args.max_length, args.max_item_tokens, args.max_steps,
                                             args.max_train_examples, args.max_validation_examples)):
         p.error("lengths, batch, step and example counts must be positive")
     if args.sweep_batches or args.sweep_accumulations or args.sweep_samplers:
-        if not args.benchmark_steps or len(args.alphas) != 1:
-            p.error("Benchmark sweeps require --benchmark-steps and one alpha")
+        if not args.benchmark_steps or len(requested_runs(args)) != 1:
+            p.error("Benchmark sweeps require --benchmark-steps and one variant")
     if args.sweep_samplers and (not args.bucket_window or args.device_trie):
         p.error("--sweep-samplers needs bucketing enabled and chooses --device-trie and --cuda-graphs itself")
     if args.sweep_accumulations:
@@ -134,11 +144,19 @@ def parse_args(argv=None):
     return args
 
 
-def run_dir(args, alpha):
+def requested_runs(args):
+    """Flower has no H3 alpha, unlike the two-level variant with alpha_new=0."""
+    return (None,) if args.flower else args.alphas
+
+
+def run_dir(args, alpha=None):
+    base = args.output_dir / f"seed_{args.seed}"
+    if args.flower:
+        return base / "flower"
+
     def label(value):
         return str(int(value)) if value.is_integer() else str(value)
-    return (args.output_dir / f"seed_{args.seed}" / f"invalid_{label(args.alpha_invalid)}"
-            / f"new_{label(alpha)}")
+    return base / f"invalid_{label(args.alpha_invalid)}" / f"new_{label(alpha)}"
 
 
 def commands(args):
@@ -147,13 +165,13 @@ def commands(args):
     common = ["--data-dir", args.data_dir, "--device", args.device, "--batch-size", args.batch_size,
               "--max-length", args.max_length, "--max-item-tokens", args.max_item_tokens,
               "--num-beams", args.num_beams]
-    for alpha in args.alphas:
+    for alpha in requested_runs(args):
         out = run_dir(args, alpha)
         if not args.eval_only:
-            variant = "cflower" if alpha == args.alpha_invalid else "two-level"
+            variant = "flower" if args.flower else ("cflower" if alpha == args.alpha_invalid else "two-level")
             cmd = [sys.executable, SCRIPTS / "train_recommender.py", *common,
                    "--output-dir", out, "--model-name", args.model_name, "--variant", variant,
-                   "--alpha-invalid", args.alpha_invalid, "--beta", args.beta,
+                   "--beta", args.beta,
                    "--precision", precision, "--gradient-accumulation-steps", args.gradient_accumulation_steps,
                    "--learning-rate", args.learning_rate, "--epochs", args.epochs, "--seed", args.seed,
                    "--validation-seed", args.eval_seed, "--selection-metric", args.selection_metric,
@@ -178,6 +196,8 @@ def commands(args):
                 cmd.append("--share-prompt")
             if args.benchmark_steps:
                 cmd.extend(["--benchmark-steps", args.benchmark_steps, "--benchmark-warmup", args.benchmark_warmup])
+            if not args.flower:
+                cmd.extend(["--alpha-invalid", args.alpha_invalid])
             if variant == "two-level":
                 cmd.extend(["--alpha-new", alpha])
             if args.gradient_checkpointing:
@@ -194,7 +214,7 @@ def commands(args):
         if not args.train_only:
             cmd = [sys.executable, SCRIPTS / "evaluate_h1_h2.py", *common,
                    "--checkpoint", out / "best", "--local-files-only", "--output-dir", out / args.split,
-                   "--split", args.split, "--seed", args.eval_seed, "--catalog-users", 0,
+                   "--split", args.split, "--seed", args.eval_seed, "--catalog-users", args.catalog_users,
                    "--reserve-item-tokens", "--precision", "bfloat16" if precision == "full-bf16" else "float32"]
             if args.tensorboard:
                 cmd.extend(["--tensorboard-dir", out / "tensorboard"])
@@ -225,7 +245,7 @@ def run(args):
             if not path.is_file():
                 sys.exit(f"Missing data file: {path}. Check --data-dir.")
         fingerprint = hashlib.sha256(catalog.read_bytes()).hexdigest() if args.eval_only else None
-        for alpha in args.alphas:
+        for alpha in requested_runs(args):
             out = run_dir(args, alpha)
             if args.eval_only:
                 best = out / "best"
@@ -235,6 +255,8 @@ def run(args):
                 data = json.loads((out / "data_config.json").read_text(encoding="utf-8"))
                 if data["catalog_sha256"] != fingerprint:
                     sys.exit(f"Catalog differs from the training split for {out}. Check --data-dir.")
+                if args.flower and data.get("variant") != "flower":
+                    sys.exit(f"Expected a Flower checkpoint in {out}. Check data_config.json.")
             destination = out / args.split if args.eval_only else out
             if destination.exists():
                 sys.exit(f"{destination} already exists. Choose a new --output-dir or different alphas.")
@@ -285,7 +307,7 @@ def sweep(args):
             print(f"{label} failed (exit {exc.returncode}), skipping", file=sys.stderr)
             continue
         if not args.dry_run:
-            path = run_dir(trial, args.alphas[0]) / "profile.json"
+            path = run_dir(trial, requested_runs(trial)[0]) / "profile.json"
             report = json.loads(path.read_text(encoding="utf-8"))
             results.append(dict(trial=label, batch_size=trial.batch_size,
                                 accumulation=trial.gradient_accumulation_steps, compile=trial.compile,

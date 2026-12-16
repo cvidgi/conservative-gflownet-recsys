@@ -13,6 +13,106 @@ os.environ.setdefault("USE_FLAX", "0")
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
+def checkpoint_metadata(checkpoint):
+    """Fingerprint local weights and configuration independently of the run directory."""
+    root = Path(checkpoint)
+    result = {}
+    training = root / "training_config.json"
+    if training.is_file():
+        loss = json.loads(training.read_text(encoding="utf-8")).get("loss")
+        if loss is not None:
+            result["loss"] = loss
+    files = sorted([*root.glob("*.safetensors"), *root.glob("*.bin")])
+    if files:
+        digest = hashlib.sha256()
+        for path in [*files, *sorted(root.glob("*config.json"))]:
+            digest.update(f"{path.name}:{path.stat().st_size}:".encode())
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+        result["checkpoint_sha256"] = digest.hexdigest()
+    return result
+
+
+def reuse_options(parser, directory):
+    """Inherit decoding and sampling settings, rejecting incompatible overrides."""
+    source = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+    old = source["arguments"]
+    if old["split"] != "test":
+        raise ValueError("--reuse-beams requires a test evaluation")
+    settings = {key: int(old[key]) for key in ("seed", "num_beams", "max_length", "max_item_tokens")}
+    settings.update(split="test", ks=json.loads(old["ks"]), precision=old["precision"],
+                    max_examples=None if old["max_examples"] == "None" else int(old["max_examples"]),
+                    reserve_item_tokens=old["reserve_item_tokens"] == "True")
+    parser.set_defaults(checkpoint=old["checkpoint"], **settings)
+    args = parser.parse_args()
+    for key, value in settings.items():
+        if key != "seed" and getattr(args, key) != value:
+            raise ValueError(f"--reuse-beams requires the original {key} setting")
+    if not args.catalog_users:
+        raise ValueError("--reuse-beams requires --catalog-users > 0 or -1")
+    return args, source
+
+
+def load_beams(args, source, metadata, catalog_sha256, dataset, indices, item_tokens, groups, sources):
+    """Validate all cached test rows before starting the expensive catalog pass."""
+    import pandas as pd
+
+    if source["catalog_sha256"] != catalog_sha256:
+        raise ValueError("Different catalog_sha256 in --reuse-beams")
+    if source.get("loss") is not None and source["loss"] != metadata.get("loss"):
+        raise ValueError("Different checkpoint loss in --reuse-beams")
+    if source.get("checkpoint_sha256"):
+        if source["checkpoint_sha256"] != metadata.get("checkpoint_sha256"):
+            raise ValueError("Different checkpoint_sha256 in --reuse-beams")
+    else:
+        # Older reports recorded only paths. Allow moving the whole run together.
+        old = source["arguments"]
+        original, current = Path(old["checkpoint"]), Path(args.checkpoint).resolve()
+        moved = args.reuse_beams / os.path.relpath(original, old["output_dir"])
+        if current != original.resolve():
+            if original.is_dir():
+                digest = metadata.get("checkpoint_sha256")
+                if not digest or digest != checkpoint_metadata(original).get("checkpoint_sha256"):
+                    raise ValueError("Different checkpoint weights in --reuse-beams")
+            elif current != moved.resolve():
+                raise ValueError("Different checkpoint path in --reuse-beams")
+        print("Warning: old test has no checkpoint hash. Verify that its weights are unchanged.", file=sys.stderr)
+
+    tokens_path = args.reuse_beams / "catalog_tokens.csv.gz"
+    if tokens_path.is_file():
+        tokens = pd.read_csv(tokens_path).set_index("item_id", verify_integrity=True)["token_ids"]
+        if len(tokens) != len(item_tokens) or any(
+                item_tokens.get(item) != tuple(json.loads(path)) for item, path in tokens.items()):
+            raise ValueError("Different tokenized catalog in --reuse-beams")
+    frame = pd.read_csv(args.reuse_beams / "examples.csv", keep_default_na=False)
+    frame = frame.set_index("example_index", verify_integrity=True).sort_index()
+    if frame.index.tolist() != indices or source["examples"] != len(indices):
+        raise ValueError("Different test examples in --reuse-beams")
+    if not {"free_item_ids", "constrained_item_ids"}.issubset(frame):
+        raise ValueError("--reuse-beams requires free_item_ids and constrained_item_ids in examples.csv")
+    rows = frame.to_dict("records")
+    prompts = hashlib.sha256()
+    for position, row in enumerate(rows):
+        example = dataset.examples[position]
+        target = example["target_item_id"]
+        if (row["user_id"], row["target_item_id"], row["target_group"], row["cold_source"]) != (
+                example["user_id"], target, groups[target], sources[target]):
+            raise ValueError(f"Different test example at index {indices[position]}")
+        row["prompt_ids"] = dataset[position]["prompt_ids"]
+        prompts.update(json.dumps(row["prompt_ids"]).encode("ascii"))
+        for mode in ("free", "constrained"):
+            items = json.loads(row[f"{mode}_item_ids"])
+            if (not isinstance(items, list) or len(items) != max(args.ks)
+                    or items.count(None) != row[f"{mode}_invalid"]
+                    or any(v is not None and (type(v) is not int or v not in item_tokens) for v in items)):
+                raise ValueError(f"Invalid cached {mode}_item_ids at index {indices[position]}")
+            row[f"{mode}_item_ids"] = items
+    if prompts.hexdigest() != source["prompts_sha256"]:
+        raise ValueError("Different prompts_sha256 in --reuse-beams")
+    return rows
+
+
 def summarize(frame, catalog, recommended):
     """Coverage counts items from each slice recommended across all evaluated prompts."""
     columns = [column for column in frame if "@" in column]
@@ -55,6 +155,8 @@ def main():
     parser.add_argument("--examples-dir", type=Path, help="Defaults to <data-dir>/examples.")
     parser.add_argument("--split", choices=("validation", "test"), default="validation")
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--reuse-beams", type=Path,
+                        help="Reuse saved test lists and decoding settings. Only score the selected catalog users.")
     parser.add_argument("--tensorboard-dir", type=Path,
                         help="Write final metrics for the selected checkpoint to this TensorBoard run.")
     parser.add_argument("--max-examples", type=int, help="Seeded random subsample of the split.")
@@ -75,6 +177,11 @@ def main():
     parser.add_argument("--precision", choices=("float32", "bfloat16"), default="float32")
     parser.add_argument("--local-files-only", action="store_true")
     args = parser.parse_args()
+    if args.reuse_beams:
+        try:
+            args, source = reuse_options(parser, args.reuse_beams)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            parser.error(f"Cannot reuse test: {exc}")
     if args.tensorboard_dir is not None and find_spec("tensorboard") is None:
         parser.error("TensorBoard logging requires python -m pip install -r requirements.txt")
     k = max(args.ks)
@@ -155,6 +262,13 @@ def main():
         parser.error("CUDA is unavailable. Check your PyTorch CUDA build and GPU driver.")
     if args.output_dir.exists():
         parser.error(f"{args.output_dir} already exists. Choose a new --output-dir.")
+    metadata = checkpoint_metadata(args.checkpoint)
+    cached = None
+    if args.reuse_beams:
+        try:
+            cached = load_beams(args, source, metadata, catalog_sha256, dataset, indices, item_tokens, groups, sources)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            parser.error(f"Cannot reuse test: {exc}")
     model = load_for_evaluation(
         args.checkpoint, local_files_only=args.local_files_only, dtype=getattr(torch, args.precision),
     ).to(device)
@@ -172,14 +286,18 @@ def main():
                    unit="batch", dynamic_ncols=True, disable=None)
     for start in batches:
         positions = range(start, min(start + args.batch_size, len(dataset)))
-        encoded = [dataset[position] for position in positions]
-        batch = collator(encoded)
-        prompt_ids = batch["prompt_input_ids"].to(device)
-        prompt_mask = batch["prompt_attention_mask"].to(device)
-        lists = {
-            "free": beam_recommend(model, prompt_ids, prompt_mask, item_by_path, **options),
-            "constrained": beam_recommend(model, prompt_ids, prompt_mask, item_by_path, trie=trie, **options),
-        }
+        if cached is not None:
+            encoded = cached[start:positions.stop]
+            lists = {mode: [row[f"{mode}_item_ids"] for row in encoded] for mode in modes}
+        else:
+            encoded = [dataset[position] for position in positions]
+            batch = collator(encoded)
+            prompt_ids = batch["prompt_input_ids"].to(device)
+            prompt_mask = batch["prompt_attention_mask"].to(device)
+            lists = {
+                "free": beam_recommend(model, prompt_ids, prompt_mask, item_by_path, **options),
+                "constrained": beam_recommend(model, prompt_ids, prompt_mask, item_by_path, trie=trie, **options),
+            }
         for row, position in enumerate(positions):
             example = dataset.examples[position]
             prompts.update(json.dumps(encoded[row]["prompt_ids"]).encode("ascii"))
@@ -193,6 +311,13 @@ def main():
                 for cutoff in args.ks:
                     recommended[mode][cutoff].update(item for item in items[:cutoff] if item is not None)
             if example["user_id"] in catalog_users:
+                if cached is not None and not args.catalog_arp and encoded[row].get(f"catalog_hr@{k}", "") != "":
+                    for metric in ("hr", "ndcg"):
+                        for cutoff in args.ks:
+                            key = f"catalog_{metric}@{cutoff}"
+                            record[key] = float(encoded[row][key])
+                    records.append(record)
+                    continue
                 prompt = encoded[row]["prompt_ids"]
                 top_items = None
                 if args.catalog_arp:
@@ -220,6 +345,7 @@ def main():
         tokens.to_csv(args.output_dir / "catalog_tokens.csv.gz", index=False,
                       compression={"method": "gzip", "mtime": 0})
     summary = summarize(frame, catalog, recommended)
+    summary.update(metadata)
     summary["catalog_sha256"] = catalog_sha256
     summary["prompts_sha256"] = prompts.hexdigest()
     summary["arguments"] = {name: str(value) for name, value in vars(args).items()}
