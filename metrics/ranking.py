@@ -15,6 +15,21 @@ def rank_metrics(rank, ks):
     }
 
 
+def arp_metrics(items, train_counts, ks):
+    """Mean train interactions per top-K slot and per valid recommendation.
+
+    Slice before dropping invalid slots so lower-ranked items never move up.
+    A valid cold item counts in both denominators even when its count is zero.
+    """
+    result = {}
+    for k in ks:
+        counts = [train_counts[item] for item in items[:k] if item is not None]
+        total = sum(counts)
+        result[f"arp@{k}"] = total / k
+        result[f"arp_valid@{k}"] = total / len(counts) if counts else math.nan
+    return result
+
+
 def user_bootstrap(values, users, *, samples=1000, seed=0):
     values = np.asarray(values, dtype=float)
     _, inverse = np.unique(np.asarray(users), return_inverse=True)

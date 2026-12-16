@@ -51,16 +51,18 @@ def compare(subtb, csubtb, training_seeds, *, samples=1000, seed=0):
             frame = pd.read_csv(directory / "examples.csv").set_index("example_index", verify_integrity=True).sort_index()
             ids = frame[["user_id", "target_item_id"]]
             metrics = frame.filter(like="@")
+            # Legacy runs lack ARP, and a valid-only mean can be missing for either model.
+            rank_missing = metrics.loc[:, ~metrics.columns.str.contains(r"_arp(?:_valid)?@")].isna()
             if reference is None:
-                reference, fingerprint, missing = ids, key, metrics.isna()
-            elif key != fingerprint or not ids.equals(reference) or not metrics.isna().equals(missing):
+                reference, fingerprint, missing = ids, key, rank_missing
+            elif key != fingerprint or not ids.equals(reference) or not rank_missing.equals(missing):
                 raise ValueError("Runs must use identical catalogs, prompts, examples and catalog-ranked users")
             rows.append(metrics)
             rates.append(summary["invalid_rate"])
         frames[variant] = rows
         means = pd.DataFrame([row.mean() for row in rows])
         cells[variant] = {
-            name: {"mean": float(values.mean()), "std": float(values.std()) if len(rows) > 1 else None}
+            name: {"mean": float(values.mean()), "std": float(values.std()) if values.count() > 1 else None}
             for name, values in means.items() if values.notna().any()
         }
         invalid[variant] = pd.DataFrame(rates).mean().to_dict()
@@ -81,6 +83,15 @@ def compare(subtb, csubtb, training_seeds, *, samples=1000, seed=0):
     names = sorted(column[len("free_"):] for column in averaged if column.startswith("free_"))
     for name in names:
         delta = {mode: averaged[f"{mode}_{name}"] for mode in MODES if f"{mode}_{name}" in averaged}
+        if name.startswith(("arp@", "arp_valid@")):
+            # Popularity is descriptive. Use examples paired across all seeds for each mode.
+            result = {
+                f"delta_{mode}": {**interval(values, values.notna()), "examples": int(values.count())}
+                for mode, values in delta.items() if values.notna().any()
+            }
+            if result:
+                report["metrics"][name] = result
+            continue
         result = {
             "delta_free": interval(delta["free"], everyone),
             "delta_constrained": interval(delta["constrained"], everyone),

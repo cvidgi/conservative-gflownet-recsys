@@ -46,8 +46,8 @@ def summarize(frame, catalog, recommended):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="H1-H3 for one checkpoint: free and catalog-constrained beam search "
-                    "plus exact full-catalog metrics for selected users.",
+        description="Evaluate one checkpoint with free and constrained beam search, "
+                    "ARP and optional catalog ranking. Save token paths on test for H4.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--checkpoint", default="Qwen/Qwen2.5-1.5B-Instruct")
@@ -60,6 +60,8 @@ def main():
     parser.add_argument("--max-examples", type=int, help="Seeded random subsample of the split.")
     parser.add_argument("--catalog-users", type=int, default=100,
                         help="Users ranked against the whole catalog (-1 for all, 0 to skip).")
+    parser.add_argument("--catalog-arp", action="store_true",
+                        help="Also compute ARP for exact catalog top-K. Scores every item for selected users.")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--ks", type=int, nargs="+", default=[5, 10])
     parser.add_argument("--num-beams", type=int, default=10)
@@ -82,6 +84,8 @@ def main():
         parser.error("--num-beams must be at least max(--ks)")
     if args.catalog_users < -1 or args.catalog_chunk_size < 1:
         parser.error("Use --catalog-users >= -1 and a positive --catalog-chunk-size")
+    if args.catalog_arp and not args.catalog_users:
+        parser.error("--catalog-arp requires --catalog-users > 0 or -1")
 
     sys.path.insert(0, str(PROJECT_ROOT))
     import numpy as np
@@ -91,9 +95,9 @@ def main():
     from transformers import AutoTokenizer, GenerationConfig
 
     from datasets.language_model import RecommendationCollator, RecommendationDataset, encode_catalog
-    from decoding import beam_recommend, build_trie
+    from decoding import beam_recommend, build_trie, score_catalog
     from decoding.catalog import catalog_rank_at_k
-    from metrics import list_rank, rank_metrics
+    from metrics import arp_metrics, list_rank, rank_metrics
     from models.adapters import load_for_evaluation
     from training import resolve_device
 
@@ -101,6 +105,9 @@ def main():
     catalog_path = args.data_dir / "catalog.csv.gz"
     catalog_sha256 = hashlib.sha256(catalog_path.read_bytes()).hexdigest()
     catalog = pd.read_csv(catalog_path, keep_default_na=False, dtype={"asin": str, "title": str})
+    if ("train_count" not in catalog or not pd.api.types.is_integer_dtype(catalog["train_count"])
+            or catalog["train_count"].lt(0).any()):
+        parser.error("ARP requires nonnegative integer train_count values in catalog.csv.gz")
     if "cold_source" not in catalog:
         catalog["cold_source"] = np.where(catalog["item_group"].str.startswith("cold_"), "natural", "")
     tokenizer = AutoTokenizer.from_pretrained(args.checkpoint, local_files_only=args.local_files_only)
@@ -113,8 +120,19 @@ def main():
     trie = build_trie(paths)
     if args.catalog_users:
         paths.sort(key=len)
-    groups = catalog.set_index("item_id")["item_group"].to_dict()
-    sources = catalog.set_index("item_id")["cold_source"].to_dict()
+    if args.catalog_arp:
+        item_index = {item_by_path[path]: i for i, path in enumerate(paths)}
+    by_item = catalog.set_index("item_id")
+    groups = by_item["item_group"].to_dict()
+    sources = by_item["cold_source"].to_dict()
+    train_counts = by_item["train_count"].to_dict()
+
+    def recommendation_metrics(mode, rank, items=None):
+        values = rank_metrics(rank, args.ks)
+        if items is not None:
+            values.update(arp_metrics(items, train_counts, args.ks))
+            values["item_ids"] = json.dumps(items, separators=(",", ":"))
+        return {f"{mode}_{name}": value for name, value in values.items()}
 
     dataset = RecommendationDataset(
         examples_dir / f"{args.split}.jsonl.gz", catalog, tokenizer, item_tokens=item_tokens,
@@ -171,15 +189,23 @@ def main():
             for mode in modes:
                 items = lists[mode][row]
                 record[f"{mode}_invalid"] = items.count(None)
-                record.update({f"{mode}_{name}": value
-                               for name, value in rank_metrics(list_rank(items, target), args.ks).items()})
+                record.update(recommendation_metrics(mode, list_rank(items, target), items))
                 for cutoff in args.ks:
                     recommended[mode][cutoff].update(item for item in items[:cutoff] if item is not None)
             if example["user_id"] in catalog_users:
-                probes = [item_tokens[item] for mode in modes for item in lists[mode][row] if item is not None]
-                rank = catalog_rank_at_k(model.backbone, encoded[row]["prompt_ids"], paths,
-                                         item_tokens[target], probes, k=k, chunk_size=args.catalog_chunk_size)
-                record.update({f"catalog_{name}": value for name, value in rank_metrics(rank, args.ks).items()})
+                prompt = encoded[row]["prompt_ids"]
+                top_items = None
+                if args.catalog_arp:
+                    scores = score_catalog(model.backbone, prompt, paths, chunk_size=args.catalog_chunk_size)
+                    rank = int((scores > scores[item_index[target]]).sum()) + 1
+                    top = scores.argsort(descending=True, stable=True)[:k].tolist()
+                    top_items = [item_by_path[paths[i]] for i in top]
+                else:
+                    # Preserve early stopping when only the target's rank is needed.
+                    probes = [item_tokens[item] for mode in modes for item in lists[mode][row] if item is not None]
+                    rank = catalog_rank_at_k(model.backbone, prompt, paths, item_tokens[target], probes,
+                                             k=k, chunk_size=args.catalog_chunk_size)
+                record.update(recommendation_metrics("catalog", rank, top_items))
             records.append(record)
         if batches.disable or not sys.stdout.isatty():
             print(f"{len(records):,}/{len(dataset):,} examples", flush=True)
@@ -187,6 +213,12 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=False)
     frame = pd.DataFrame(records)
     frame.to_csv(args.output_dir / "examples.csv", index=False)
+    if args.split == "test":
+        # H4 needs the entire trie, including items never recommended by this model.
+        tokens = catalog[["item_id", "train_count", "item_group"]].copy()
+        tokens["token_ids"] = [json.dumps(item_tokens[item], separators=(",", ":")) for item in tokens["item_id"]]
+        tokens.to_csv(args.output_dir / "catalog_tokens.csv.gz", index=False,
+                      compression={"method": "gzip", "mtime": 0})
     summary = summarize(frame, catalog, recommended)
     summary["catalog_sha256"] = catalog_sha256
     summary["prompts_sha256"] = prompts.hexdigest()

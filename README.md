@@ -286,6 +286,40 @@ python scripts/run_h3.py --eval-only --split test --alphas 1 0.1 --seed 42
 - `validation/summary.json` и `validation/examples.csv` содержат метрики и результаты по примерам. В `slices` отдельно доступны warm, cold_validation и cold_test, у холодных групп есть разрез `by_cold_source` по natural и holdout.
 - Если CFlower входит в список, `comparison.json` каждого кандидата содержит разность constrained cold-NDCG@10, 95%-й парный bootstrap-интервал по пользователям и изменение общей доли невалидных свободных генераций. На validation учитывается `cold_validation`, на test — только `cold_test`. Поле `meets_h3` проверяет положительную разность и рост invalid rate не более чем на 1 п.п. При отсутствии нужных cold-примеров результат равен `null`.
 
+## ARP и подготовка результатов для H4
+
+`scripts/evaluate_h1_h2.py` автоматически считает Average Recommendation Popularity (ARP) на validation и test. Это относится и к финальной оценке из `scripts/run_h3.py`. Обучение и выбор лучшей эпохи остаются прежними.
+
+Для каждого примера **ARP@K** равна сумме `train_count` рекомендованных товаров в первых K позициях, делённой на K. Популярность измеряется числом взаимодействий в train. У холодных товаров она равна нулю. Невалидная позиция вносит ноль и сохраняет своё место. **ARP_valid@K** делит ту же сумму на число валидных позиций. Если их нет, в CSV остаётся пустое значение. Сводка усредняет значения по примерам с определённой метрикой и показывает их число в `counts`. При высокой доле ошибок генерации сверяйте обе версии ARP с `invalid_rate`.
+
+По умолчанию ARP считается для K = 5 и K = 10. Для других значений передайте `--ks` в `evaluate_h1_h2.py`. Префиксы `free_` и `constrained_` соответствуют двум режимам beam search. В `scripts/compare_h1_h2.py` разности ARP считаются по общим примерам отдельно для каждого режима.
+
+Для точного топа по всему каталогу в `evaluate_h1_h2.py` есть дополнительный флаг `--catalog-arp`. Он требует оценки каждого товара для каждого выбранного примера и может заметно увеличить время работы. Начните с небольшой подвыборки через `--catalog-users`. Без флага вычисление ранга цели для HR и NDCG сохраняет раннюю остановку. Для H4 достаточно двух режимов генерации.
+
+Для H4 оцените **Flower** (`--variant flower`, оба штрафа равны нулю) и **CFlower** (оба штрафа равны 1) на одном test с одинаковыми параметрами. В `run_h3.py` команда `--alphas 0 --alpha-invalid 1` обучает двухуровневый вариант со штрафом за выход из каталога. Для Flower используйте чекпойнт из `train_recommender.py --variant flower`.
+
+`python scripts/run_h1_h2.py --seeds 42` обучает модели и выполняет обе оценки. Если уже есть результаты этого запуска с ARP и токенизированным каталогом, используйте их для H4 напрямую. Скрипт пропускает завершённые этапы, поэтому обновление кода само по себе не добавит ARP в старые результаты.
+
+Пример повторной оценки готовых моделей из `run_h1_h2.py` только для H4 без обучения. Укажите свою папку с моделями. Если при обучении использовался другой лимит длины, измените `--max-length` для обеих моделей.
+
+```bash
+ROOT=outputs/h1_h2/seed_42
+for run in "$ROOT/flower" "$ROOT/cflower"; do
+  python scripts/evaluate_h1_h2.py \
+    --checkpoint "$run/best" --split test --output-dir "$run/test_arp" \
+    --data-dir data/processed/amazon2018/Video_Games \
+    --device cuda --precision bfloat16 --batch-size 8 --num-beams 10 \
+    --max-length 416 --max-item-tokens 128 --reserve-item-tokens \
+    --catalog-users 0 --seed 0 || break
+done
+```
+
+Для последующего анализа на CPU сохраните обе папки `test/` (или `test_arp/` из примера) целиком.
+
+- `examples.csv` содержит метрики каждого примера, ID пользователя и цели, а также упорядоченные массивы `free_item_ids` и `constrained_item_ids` в JSON. Невалидные позиции отмечены `null`. С флагом `--catalog-arp` добавляется `catalog_item_ids`.
+- `summary.json` содержит средние метрики, срезы по группе целевого товара, настройки оценки и контрольные суммы каталога и промптов.
+- `catalog_tokens.csv.gz` содержит все товары, их `train_count`, `item_group` и пути `token_ids` с EOS в формате JSON. По ним можно восстановить деревья каталога и train без модели и токенизатора.
+
 ## Источники
 
 [1] Improving LLM-Based Recommenders with Conservative Generative Flow Networks (CFlower). [OpenReview: FXIy6qfQIR](https://openreview.net/forum?id=FXIy6qfQIR).
